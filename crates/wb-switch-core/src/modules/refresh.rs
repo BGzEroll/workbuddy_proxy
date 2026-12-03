@@ -258,6 +258,10 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
 /// 刷新返回 12153 invalid_grant（Session doesn't have required client）导致
 /// 账号被迫重新登录。
 pub async fn run_keepalive_cycle() -> Value {
+    run_keepalive_for(account::load_accounts()).await
+}
+
+pub async fn run_keepalive_for(accounts: Vec<Value>) -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&KEEPALIVE_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
@@ -266,7 +270,6 @@ pub async fn run_keepalive_cycle() -> Value {
         .get("keepalive_days")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
     let mut results: Vec<Value> = Vec::new();
     for mut acc in accounts {

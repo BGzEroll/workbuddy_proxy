@@ -354,11 +354,11 @@ const ROTATE_NUMBER_FIELDS = {
 type RotateNumberKey = keyof typeof ROTATE_NUMBER_FIELDS;
 
 /** 自动签到配置 + 一键签到 + 日志（含自动旅行行）。 */
-function AutoCheckinCard() {
+export function AutoCheckinCard({ serverMode = false }: { serverMode?: boolean }) {
   /** 自动旅行与自动签到同卡，按档位决定是否渲染该行（国际版无成长中心）。 */
   const variant = useAccountsStore((s) => s.variant);
   const accounts = useAccountsStore((s) => s.accounts);
-  const fetchAll = useAccountsStore((s) => s.fetchAll);
+  const fetchAll = useAccountsStore((s) => serverMode ? s.reconcileAccounts : s.fetchAll);
   const [cfg, setCfg] = useState<CheckinConfig | null>(null);
   /** 显示草稿的同步镜像：事件回调与异步回读都要读最新值，state 只负责渲染。 */
   const draftRef = useRef<CheckinConfig | null>(null);
@@ -752,7 +752,7 @@ function AutoCheckinCard() {
 
           {/* 成长中心（派猫猫旅行）仅国内版开放：国际版不渲染该行，也不请求其配置。
               行本身独立于签到配置的加载状态，签到配置读取失败也不影响开关。 */}
-          {variantSupportsTravel(variant) ? <AutoTravelRow /> : null}
+          {!serverMode && variantSupportsTravel(variant) ? <AutoTravelRow /> : null}
 
           <AccordionSettingsRow
             value="logs"

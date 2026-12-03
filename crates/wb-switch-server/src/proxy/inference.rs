@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use axum::extract::{rejection::JsonRejection, State};
 use axum::http::{header, StatusCode};
@@ -9,25 +9,22 @@ use axum::Json;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use wb_switch_core::modules::{account, config, refresh, variant::WbVariant};
+use wb_switch_core::modules::config;
 
 use super::protocol::{self, Completion, Event};
-use super::{write_state, AccountRuntime, ApiError, Gateway, Model, RequestLog};
-
-const MOCK_ACCOUNT: &str = "mock";
+use super::{scheduler, write_state, ApiError, Model, Proxy, RequestLog};
 
 pub async fn chat(
-    State(gateway): State<Gateway>,
+    State(proxy): State<Proxy>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(mut body) = body.map_err(|error| {
         ApiError::new(
             error.status(),
             "invalid_request_error",
-            "Expected a JSON chat request within the body size limit",
+            "Expected a JSON chat request",
         )
     })?;
     let id = body["model"].as_str().ok_or_else(|| {
@@ -52,29 +49,24 @@ pub async fn chat(
         ));
     }
     let streaming = body["stream"].as_bool().unwrap_or(false);
-    let (model, enabled) = {
-        let settings = gateway.settings.lock().unwrap();
-        let model = settings
-            .models
-            .iter()
-            .find(|model| model.id == id && model.enabled)
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "model_not_found",
-                    "The requested model is not configured or enabled",
-                )
-            })?;
-        (
-            model.clone(),
-            !settings.disabled_accounts.contains(&model.account_id),
-        )
-    };
-    let mut request = Request::new(gateway.clone(), model.clone());
+    let model = proxy
+        .settings
+        .lock()
+        .unwrap()
+        .models
+        .iter()
+        .find(|model| model.id == id && model.enabled)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                "The requested model is not configured or enabled",
+            )
+        })?;
+    let mut request = Request::new(proxy.clone(), &model);
     let request_id = request.log.id.parse().unwrap();
-    let mut response = match forward(&gateway, model, &mut body, enabled, streaming, &mut request)
-        .await
-    {
+    let mut response = match forward(&proxy, &model, &mut body, streaming, &mut request).await {
         Ok(Upstream::Json(value)) => {
             request.success();
             Json(value).into_response()
@@ -151,86 +143,19 @@ async fn next_event(events: &mut Events) -> Result<Option<Event>, ApiError> {
 }
 
 async fn forward(
-    gateway: &Gateway,
-    model: Model,
+    proxy: &Proxy,
+    model: &Model,
     body: &mut Value,
-    enabled: bool,
     streaming: bool,
     request: &mut Request,
 ) -> Result<Upstream, ApiError> {
-    let variant = model.provider.variant();
-    if variant.is_some() == gateway.mock.is_some() || !enabled {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "account_unavailable",
-            "The configured provider or account is disabled",
-        ));
-    }
-    request.acquire()?;
-    let (url, headers) = match variant {
-        Some(variant) => {
-            let current = account::find_account(&model.account_id)
-                .filter(|acc| {
-                    acc["id"].as_str() == Some(&model.account_id)
-                        && account::variant_of(acc) == variant
-                })
-                .ok_or_else(account_error)?;
-            if account::get_str(&current, "access_token").is_none()
-                || current["needs_relogin"] == true
-            {
-                return Err(account_error());
-            }
-            let current =
-                if refresh::expires_soon(&current, 60_000) || current["expiresAt"].is_null() {
-                    refresh::ensure_fresh_token(current, &json!({"lazy_refresh_hours": 1})).await
-                } else {
-                    current
-                };
-            if current["needs_relogin"] == true {
-                return Err(account_error());
-            }
-            if refresh::expires_soon(&current, 0) {
-                return Err(ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_error",
-                    "WorkBuddy token refresh failed",
-                ));
-            }
-            let base = match variant {
-                WbVariant::Cn => "https://copilot.tencent.com",
-                WbVariant::Ai => variant.api_endpoint(),
-            };
-            let mut headers = account::build_auth_headers(&current);
-            headers.insert("Accept".into(), "text/event-stream".into());
-            (format!("{base}/v2/chat/completions"), headers)
-        }
-        None => (
-            gateway
-                .mock
-                .as_ref()
-                .unwrap()
-                .join("/v2/chat/completions")
-                .unwrap()
-                .to_string(),
-            Default::default(),
-        ),
-    };
-
     body["model"] = json!(model.upstream_model);
     body["stream"] = json!(true);
     if !streaming && body["stream_options"]["include_usage"].is_null() {
         body["stream_options"]["include_usage"] = json!(true);
     }
 
-    let mut upstream = gateway.client.post(url);
-    for (key, value) in headers {
-        upstream = upstream.header(key, value);
-    }
-    let response = upstream
-        .json(body)
-        .send()
-        .await
-        .map_err(ApiError::transport)?;
+    let response = scheduler::send(proxy, model, body, request).await?;
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
@@ -285,40 +210,25 @@ async fn forward(
     Ok(Upstream::Json(completion.finish()?))
 }
 
-fn account_error() -> ApiError {
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "account_needs_login",
-        "The selected WorkBuddy account needs to log in",
-    )
-}
-
-struct Request {
-    gateway: Gateway,
-    account_id: String,
+pub(super) struct Request {
+    proxy: Proxy,
     started: Instant,
     log: RequestLog,
-    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 impl Request {
-    fn new(gateway: Gateway, model: Model) -> Self {
-        let account_id = if model.provider.variant().is_none() {
-            MOCK_ACCOUNT.into()
-        } else {
-            model.account_id
-        };
+    fn new(proxy: Proxy, model: &Model) -> Self {
+        proxy.active.fetch_add(1, Ordering::Relaxed);
         Self {
-            gateway,
-            account_id,
+            proxy,
             started: Instant::now(),
-            permits: None,
             log: RequestLog {
                 at: config::now_ms(),
                 id: Uuid::new_v4().simple().to_string(),
-                model: model.id,
-                upstream_model: model.upstream_model,
+                model: model.id.clone(),
+                upstream_model: model.upstream_model.clone(),
                 provider: model.provider,
+                account_id: None,
                 status: 499,
                 input_tokens: None,
                 output_tokens: None,
@@ -330,47 +240,12 @@ impl Request {
         }
     }
 
-    fn acquire(&mut self) -> Result<(), ApiError> {
-        let concurrent = || {
-            ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "concurrency_limit",
-                "Gateway concurrency limit reached",
-            )
-        };
-        let global = self
-            .gateway
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| concurrent())?;
-        let mut runtime = self.gateway.account_runtime.lock().unwrap();
-        let entry = runtime
-            .entry(self.account_id.clone())
-            .or_insert_with(|| AccountRuntime {
-                slots: Arc::new(Semaphore::new(self.gateway.account_concurrency)),
-                status: "ready",
-                retry_until: None,
-            });
-        if let Some(remaining) = entry
-            .retry_until
-            .and_then(|until| until.checked_duration_since(Instant::now()))
-        {
-            let mut error = ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_exceeded",
-                "WorkBuddy rate limit exceeded",
-            );
-            error.retry_after = (remaining.as_secs() + 1).to_string().parse().ok();
-            return Err(error);
+    pub(super) fn select(&mut self, id: &str) {
+        let mut runtime = self.proxy.account_runtime.lock().unwrap();
+        if let Some(previous) = self.log.account_id.replace(id.to_owned()) {
+            runtime.get_mut(&previous).unwrap().active -= 1;
         }
-        let account = entry
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| concurrent())?;
-        self.permits = Some((global, account));
-        Ok(())
+        runtime.entry(id.to_owned()).or_default().active += 1;
     }
 
     fn observe(&mut self, chunk: &Value) {
@@ -392,7 +267,7 @@ impl Request {
     fn success(&mut self) {
         self.log.status = 200;
         self.log.error = None;
-        self.account_status("ready", None);
+        self.account_status(None);
     }
 
     fn fail(&mut self, error: &ApiError) {
@@ -412,60 +287,48 @@ impl Request {
             | "invalid_upstream_response" => "upstream_error",
             _ => return,
         };
-        let retry = error.retry_after.as_ref().and_then(retry_deadline);
-        self.account_status(status, retry);
+        self.account_status(Some(status));
     }
 
-    fn account_status(&self, status: &'static str, retry: Option<Instant>) {
-        if self.permits.is_some() {
-            let mut runtime = self.gateway.account_runtime.lock().unwrap();
-            let entry = runtime.get_mut(&self.account_id).unwrap();
-            if retry.is_some()
-                || entry
-                    .retry_until
-                    .is_none_or(|until| until <= Instant::now())
-            {
-                entry.status = status;
-                entry.retry_until = retry;
-            }
+    pub(super) fn account_status(&self, error: Option<&'static str>) {
+        if let Some(id) = &self.log.account_id {
+            self.proxy
+                .account_runtime
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .last_error = error;
         }
     }
-}
-
-fn retry_deadline(header: &axum::http::HeaderValue) -> Option<Instant> {
-    let value = header.to_str().ok()?;
-    let duration = value
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
-        .or_else(|| {
-            httpdate::parse_http_date(value)
-                .ok()?
-                .duration_since(SystemTime::now())
-                .ok()
-        })?;
-    Instant::now().checked_add(duration)
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
         self.log.elapsed_ms = self.started.elapsed().as_millis() as u64;
-        let mut metrics = self.gateway.metrics.lock().unwrap();
-        metrics.requests += 1;
-        if self.log.status == 200 {
-            metrics.successes += 1;
+        self.proxy.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(id) = &self.log.account_id {
+            self.proxy
+                .account_runtime
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .active -= 1;
         }
+        let mut metrics = self.proxy.metrics.lock().unwrap();
+        metrics.requests += 1;
         if metrics.recent.len() >= 100 {
             metrics.recent.pop();
         }
         metrics.recent.insert(0, self.log.clone());
         if write_state(
-            &self.gateway.directory.join("gateway-requests.json"),
+            &self.proxy.directory.join("gateway-requests.json"),
             &*metrics,
         )
         .is_err()
         {
-            eprintln!("Failed to persist gateway request statistics");
+            eprintln!("Failed to persist proxy request log");
         }
     }
 }

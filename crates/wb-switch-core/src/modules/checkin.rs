@@ -396,7 +396,9 @@ fn auto_checkin_excluded(account: &Value, cfg: &Value) -> bool {
 }
 
 fn allows_auto_checkin(account: &Value, cfg: &Value) -> bool {
-    variant_of(account).supports_checkin() && !auto_checkin_excluded(account, cfg)
+    variant_of(account).supports_checkin()
+        && !auto_checkin_excluded(account, cfg)
+        && account["needs_relogin"] != true
 }
 
 /// 在执行异步操作前检查偏好：被排除时不 poll future，因此不会查询、刷新 token 或提交。
@@ -789,10 +791,16 @@ pub fn accounts_checked_in_today(
         let Some(id) = account.get("id").and_then(Value::as_str) else {
             return false;
         };
-        latest_today_result(logs, id, today)
-            .map(|result| result == "success" || result == "already")
-            .unwrap_or(false)
+        checked_in_on(logs, id, today)
     })
+}
+
+/// 从已有签到记录判断账号在指定本地日期是否已签到。
+pub fn checked_in_on(logs: &[Value], id: &str, date: &str) -> bool {
+    matches!(
+        latest_today_result(logs, id, date),
+        Some("success" | "already")
+    )
 }
 
 /// 给签到日志行补齐档位（宿主按档位过滤用）。

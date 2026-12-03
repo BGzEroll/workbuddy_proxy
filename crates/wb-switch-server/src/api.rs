@@ -226,6 +226,8 @@ pub fn router() -> Router {
         .fallback(static_handler)
 }
 
+pub(crate) static CHECKIN_CONFIG_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 pub(crate) fn server_account_routes() -> Router {
     Router::new()
         .route("/api/accounts", get(server_accounts))
@@ -239,9 +241,14 @@ pub(crate) fn server_account_routes() -> Router {
         .route("/api/export-accounts", post(api_export_accounts))
         .route("/api/import/preview", post(api_preview_import))
         .route("/api/import", post(api_import))
-        .route("/api/credits", post(api_credits))
-        .route("/api/credits/stats", get(api_credit_statistics))
         .route("/api/refresh-token", post(server_refresh_token))
+        .route("/api/checkin/status", get(api_checkin_status))
+        .route("/api/checkin/all", post(api_checkin_all))
+        .route(
+            "/api/checkin/config",
+            get(api_checkin_config).post(api_save_checkin_config),
+        )
+        .route("/api/checkin/logs", get(api_checkin_logs))
 }
 
 async fn server_accounts() -> Response {
@@ -1544,7 +1551,10 @@ async fn api_checkin_config() -> Response {
 async fn api_save_checkin_config(Json(body): Json<Value>) -> Response {
     let submitted = body.get("config").unwrap_or(&body);
     match config::save_checkin_config(submitted) {
-        Ok(()) => json_ok(config::load_checkin_config()),
+        Ok(()) => {
+            CHECKIN_CONFIG_CHANGED.notify_one();
+            json_ok(config::load_checkin_config())
+        }
         Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST),
     }
 }

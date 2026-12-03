@@ -8,7 +8,7 @@
 //! ```
 
 mod api;
-mod gateway;
+mod proxy;
 
 use serde_json::json;
 
@@ -133,6 +133,12 @@ async fn main() {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("serve");
     match cmd {
         "status" => print_status(variant_arg(&args)),
+        "healthcheck" => {
+            if let Err(error) = healthcheck().await {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
         "version" | "--version" | "-V" => {
             println!("workbuddy-switch {}", env!("CARGO_PKG_VERSION"));
         }
@@ -148,7 +154,7 @@ async fn main() {
 async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let server_mode = std::env::var("WB_SERVER_MODE").as_deref() == Ok("true");
     let mut port = if server_mode {
-        gateway::env_number("WB_PORT", 8080)
+        server_port()?
     } else {
         default_port()
     };
@@ -159,14 +165,14 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let host = if server_mode {
-        std::env::var("WB_BIND_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+        std::env::var("WB_BIND_HOST").unwrap_or_else(|_| "0.0.0.0".into())
     } else {
         "127.0.0.1".into()
     };
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let addr = listener.local_addr()?;
     let app = if server_mode {
-        gateway::router()?
+        proxy::router()?
     } else {
         api::router()
     };
@@ -185,6 +191,24 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
         .await?;
+    Ok(())
+}
+
+fn server_port() -> Result<u16, std::num::ParseIntError> {
+    std::env::var("WB_PORT")
+        .unwrap_or_else(|_| "8080".into())
+        .parse()
+}
+
+async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()?
+        .get(format!("http://127.0.0.1:{}/health", server_port()?))
+        .send()
+        .await?
+        .error_for_status()?;
     Ok(())
 }
 

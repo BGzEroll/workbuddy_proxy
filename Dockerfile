@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -s target/release/wb-switch /usr/local/bin/wb-switch
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 700 -o 10001 -g 10001 /app/data
 COPY --from=build /usr/local/bin/wb-switch /usr/local/bin/wb-switch
@@ -30,5 +30,5 @@ WORKDIR /app
 USER 10001:10001
 ENV WB_SERVER_MODE=true WB_BIND_HOST=0.0.0.0 WB_PORT=8080 WB_SWITCH_HOME=/app/data
 EXPOSE 8080
-HEALTHCHECK --interval=20s --timeout=4s --retries=3 CMD curl -fsS --noproxy '*' "http://127.0.0.1:${WB_PORT}/health" >/dev/null
+HEALTHCHECK --interval=20s --timeout=4s --retries=3 CMD ["wb-switch", "healthcheck"]
 ENTRYPOINT ["wb-switch", "serve"]
