@@ -243,7 +243,6 @@ pub(crate) fn server_account_routes() -> Router {
         .route("/api/import", post(api_import))
         .route("/api/refresh-token", post(server_refresh_token))
         .route("/api/checkin/status", get(api_checkin_status))
-        .route("/api/checkin/all", post(api_checkin_all))
         .route(
             "/api/checkin/config",
             get(api_checkin_config).post(api_save_checkin_config),

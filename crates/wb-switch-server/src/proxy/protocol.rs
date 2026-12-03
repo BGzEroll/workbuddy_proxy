@@ -95,8 +95,20 @@ impl Finishes {
         Ok(())
     }
 
-    pub fn complete(&self) -> bool {
-        self.indexes.len() as u64 == self.expected
+    pub fn require_complete(&self) -> Result<(), ApiError> {
+        if self.indexes.len() as u64 == self.expected {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_response",
+                format!(
+                    "WorkBuddy finished {} of {} requested choices",
+                    self.indexes.len(),
+                    self.expected
+                ),
+            ))
+        }
     }
 }
 

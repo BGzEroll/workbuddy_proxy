@@ -98,11 +98,11 @@ async fn run(
     if let Some(account) = test_account.as_ref().and_then(Value::as_str) {
         model.account_ids.retain(|id| id == account);
     }
-    let mut request = Request::new(proxy.clone(), &model, verify);
+    let mut request = Request::new(proxy.clone(), &model);
     let request_id = request.log.id.parse().unwrap();
     let mut response = match forward(&proxy, &model, &mut body, streaming, n, &mut request).await {
         Ok(Upstream::Json(value)) => {
-            request.success();
+            request.success().await;
             Json(value).into_response()
         }
         Ok(Upstream::Stream { first, mut events }) => {
@@ -118,20 +118,29 @@ async fn run(
                         Ok(Some(Event::Chunk(chunk))) => {
                             request.observe(&chunk);
                             if let Err(error) = finishes.observe(&chunk) {
-                                request.fail(&error);
+                                request.fail(&error).await;
                                 yield Ok(Sse::default().data(error.json().to_string()));
                                 break;
                             }
                             Sse::default().data(chunk.to_string())
                         }
-                        Ok(Some(Event::Done)) if finishes.complete() => {
-                            request.success();
-                            yield Ok::<_, std::convert::Infallible>(Sse::default().data("[DONE]"));
+                        Ok(Some(Event::Done)) => {
+                            let terminal = match finishes.require_complete() {
+                                Ok(()) => {
+                                    request.success().await;
+                                    Sse::default().data("[DONE]")
+                                }
+                                Err(error) => {
+                                    request.fail(&error).await;
+                                    Sse::default().data(error.json().to_string())
+                                }
+                            };
+                            yield Ok::<_, std::convert::Infallible>(terminal);
                             break;
                         }
                         error => {
                             let error = error.err().unwrap_or_else(protocol::invalid_stream);
-                            request.fail(&error);
+                            request.fail(&error).await;
                             yield Ok(Sse::default().data(error.json().to_string()));
                             break;
                         }
@@ -148,7 +157,7 @@ async fn run(
             response
         }
         Err(error) => {
-            request.fail(&error);
+            request.fail(&error).await;
             error.into_response()
         }
     };
@@ -234,9 +243,7 @@ async fn forward(
         }
         let mut finishes = protocol::Finishes::new(n);
         finishes.observe(&body)?;
-        if !finishes.complete() {
-            return Err(protocol::invalid_stream());
-        }
+        finishes.require_complete()?;
         request.observe(&body);
         return Ok(Upstream::Json(body));
     }
@@ -260,7 +267,8 @@ async fn forward(
                 finishes.observe(&chunk)?;
                 completion.push(chunk)?;
             }
-            Some(Event::Done) if finishes.complete() => {
+            Some(Event::Done) => {
+                finishes.require_complete()?;
                 return Ok(Upstream::Json(completion.finish()?));
             }
             _ => return Err(protocol::invalid_stream()),
@@ -273,17 +281,17 @@ pub(super) struct Request {
     started: Instant,
     log: RequestLog,
     login: Value,
-    verify: bool,
+    account: Value,
 }
 
 impl Request {
-    fn new(proxy: Proxy, model: &Model, verify: bool) -> Self {
+    fn new(proxy: Proxy, model: &Model) -> Self {
         proxy.active.fetch_add(1, Ordering::Relaxed);
         Self {
             proxy,
             started: Instant::now(),
             login: Value::Null,
-            verify,
+            account: Value::Null,
             log: RequestLog {
                 at: config::now_ms(),
                 id: Uuid::new_v4().simple().to_string(),
@@ -305,6 +313,7 @@ impl Request {
     pub(super) fn select(&mut self, account: &Value) {
         let id = account["id"].as_str().unwrap();
         self.login = account["loginId"].clone();
+        self.account = json!({"id":id,"loginId":self.login,"variant":self.log.provider});
         let mut runtime = self.proxy.account_runtime.lock().unwrap();
         if let Some(previous) = self.log.account_id.replace(id.to_owned()) {
             runtime.get_mut(&previous).unwrap().active -= 1;
@@ -334,38 +343,65 @@ impl Request {
         }
     }
 
-    fn success(&mut self) {
+    async fn success(&mut self) {
         self.log.status = 200;
         self.log.error = None;
         self.account_status(None);
-        self.save_verification("verified");
+        self.save_verification("verified").await;
     }
 
-    fn save_verification(&self, outcome: &str) {
-        if let Some(id) = self.log.account_id.as_ref().filter(|_| self.verify) {
-            if let Some(account) = self
-                .proxy
-                .find_account(id)
-                .filter(|entry| entry["loginId"] == self.login)
-            {
-                self.proxy.observe_account(&account, |entry| {
-                    entry.tests.insert(
-                        self.log.upstream_model.clone(),
-                        (outcome.to_owned(), config::now_ms()),
-                    );
-                });
-            }
+    async fn save_verification(&self, outcome: &'static str) {
+        let Some(id) = &self.log.account_id else {
+            return;
+        };
+        let model = &self.log.upstream_model;
+        if self
+            .proxy
+            .observations
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|entry| entry.login == self.login)
+            .and_then(|entry| entry.tests.get(model))
+            .is_some_and(|(existing, _)| existing == outcome)
+        {
+            return;
         }
+        let proxy = self.proxy.clone();
+        let snapshot = self.account.clone();
+        let model = model.clone();
+        tokio::task::spawn_blocking(move || {
+            proxy.observe_account(&snapshot, |entry| {
+                if entry
+                    .tests
+                    .get(&model)
+                    .is_some_and(|(existing, _)| existing == outcome)
+                {
+                    return false;
+                }
+                entry
+                    .tests
+                    .insert(model, (outcome.to_owned(), config::now_ms()));
+                true
+            });
+        })
+        .await
+        .expect("model verification task panicked");
     }
 
-    fn fail(&mut self, error: &ApiError) {
+    async fn fail(&mut self, error: &ApiError) {
         self.log.status = error.status.as_u16();
-        self.log.error = Some(match error.upstream_code {
-            Some(code) => format!("{} ({code})", error.kind),
+        self.log.error = Some(match error.upstream_code.as_deref() {
+            Some(code) => format!(
+                "{} ({})",
+                error.kind,
+                code.as_str()
+                    .map_or_else(|| code.to_string(), str::to_owned)
+            ),
             None => error.kind.into(),
         });
-        if error.kind == "upstream_access_denied" {
-            self.save_verification("denied");
+        if error.kind == "upstream_model_access_denied" {
+            self.save_verification("denied").await;
         }
         let status = match error.kind {
             "upstream_authentication_error" => "authentication_error",
@@ -373,6 +409,7 @@ impl Request {
             "rate_limit_exceeded" => "rate_limited",
             "upstream_error"
             | "upstream_access_denied"
+            | "upstream_model_access_denied"
             | "upstream_timeout"
             | "upstream_connection_error"
             | "invalid_upstream_response" => "upstream_error",

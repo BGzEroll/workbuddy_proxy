@@ -1,5 +1,8 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -8,27 +11,35 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures_util::future::join_all;
+use futures_util::{future::join_all, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
-use wb_switch_core::modules::{account, checkin, config, credits, refresh};
+use wb_switch_core::modules::{account, checkin, config, credits, refresh, variant::WbVariant};
 
 use super::{discovery, scheduler, AccountObservation, Proxy};
 
-pub(super) type CreditSlot = Arc<AsyncMutex<Option<(Instant, Value, Value)>>>;
+#[derive(Default)]
+pub(super) struct CreditState {
+    recent: AsyncMutex<Option<(Instant, Value, Value)>>,
+    invalidated: AtomicBool,
+}
 
-pub(super) fn spawn(proxy: Proxy) -> [JoinHandle<()>; 3] {
+pub(super) type CreditSlot = Arc<CreditState>;
+
+pub(super) fn spawn(proxy: Proxy) -> [JoinHandle<()>; 4] {
     let sign_in = Arc::new(Notify::new());
     let checkins = tokio::spawn(run_checkins(proxy.clone(), sign_in.clone()));
     let keepalive = tokio::spawn(run_keepalive(proxy.clone()));
-    let accounts = tokio::spawn(run_account_updates(
-        proxy,
-        sign_in,
-        &account::LOGIN_CHANGED,
-        fetch_upstream_credit,
-    ));
-    [checkins, keepalive, accounts]
+    let accounts = tokio::spawn(run_account_updates(proxy.clone(), fetch_upstream_credit));
+    let login_events = tokio::spawn(async move {
+        loop {
+            account::LOGIN_CHANGED.notified().await;
+            sign_in.notify_one();
+            proxy.credit_schedule_changed.notify_one();
+        }
+    });
+    [checkins, keepalive, accounts, login_events]
 }
 
 async fn run_checkins(proxy: Proxy, wake: Arc<Notify>) {
@@ -54,7 +65,7 @@ async fn update_checkins(proxy: &Proxy) {
         let Some(id) = account["id"].as_str() else {
             return false;
         };
-        checkin::checked_in_on(&logs, id, &today)
+        (account["loginId"].is_null() && checkin::checked_in_on(&logs, id, &today))
             || proxy
                 .observations
                 .lock()
@@ -136,20 +147,38 @@ async fn update_checkins(proxy: &Proxy) {
 }
 
 fn record_checkin(proxy: &Proxy, account: &Value, today: &str, result: &Value) {
-    proxy.observe_account(account, |entry| match result["result"].as_str() {
-        Some("already" | "success") => {
-            entry.checkin = Some((today.to_owned(), true));
+    let succeeded = result["result"] == "success";
+    let still_current = proxy.observe_account(account, |entry| {
+        let checked_at = config::now_ms();
+        let status = match result["result"].as_str() {
+            Some("already" | "success") => Some(true),
+            _ if result["ok"] == true => result["todayCheckedIn"].as_bool(),
+            _ => None,
+        };
+        if let Some(checked_in) = status {
+            let already_signed = entry
+                .checkin
+                .as_ref()
+                .is_some_and(|(day, signed)| day == today && *signed);
+            entry.checkin = Some((today.to_owned(), already_signed || checked_in));
+            entry.checkin_at = Some(checked_at);
             entry.checkin_error = None;
-        }
-        _ => {
-            if let Some(checked_in) = result["todayCheckedIn"].as_bool() {
-                entry.checkin = Some((today.to_owned(), checked_in));
-                entry.checkin_error = None;
-            } else if let Some(error) = result["error"].as_str() {
-                entry.checkin_error = Some((config::now_ms(), error.to_owned()));
+            if succeeded {
+                credit_slot(proxy, account["id"].as_str().unwrap())
+                    .invalidated
+                    .store(true, Ordering::Release);
             }
+            true
+        } else if let Some(error) = result["error"].as_str() {
+            entry.checkin_error = Some((checked_at, error.to_owned()));
+            true
+        } else {
+            false
         }
     });
+    if succeeded && still_current {
+        proxy.credit_schedule_changed.notify_one();
+    }
 }
 
 async fn run_keepalive(proxy: Proxy) {
@@ -177,70 +206,85 @@ fn maintained_today(account: &Value, today: &str) -> bool {
         .is_some_and(|at| checkin::date_str(Some(at)) == today)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Maintenance {
+    Credit,
+    Catalog,
+}
+
 async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
     proxy: Proxy,
-    checkins: Arc<Notify>,
-    login_changed: &Notify,
     fetch_credit: impl Fn(Value) -> F,
 ) {
-    let mut cataloged = HashSet::<(String, String)>::new();
+    let mut running = HashSet::new();
+    let mut pending = FuturesUnordered::new();
     loop {
-        let (minutes, discover_models) = {
+        let (interval, discover_models) = {
             let settings = proxy.settings.lock().unwrap();
             (
-                settings.credit_refresh_minutes.max(1),
+                Duration::from_secs(settings.credit_refresh_minutes * 60),
                 settings.discover_models,
             )
         };
-        let interval = Duration::from_secs(minutes.saturating_mul(60));
         let accounts = proxy.accounts();
         let ids: HashSet<_> = accounts
             .iter()
             .filter_map(|entry| entry["id"].as_str())
             .collect();
         clean_removed(&proxy, &ids);
-        if discover_models {
-            cataloged.retain(|(id, login)| {
-                accounts.iter().any(|entry| {
-                    entry["id"].as_str() == Some(id)
-                        && entry["loginId"].as_str().unwrap_or_default() == login
-                })
-            });
-        } else {
-            cataloged.clear();
-        }
-        let work = accounts
+        let logins: HashMap<_, _> = accounts
             .iter()
-            .filter(|entry| entry["id"].is_string() && scheduler::can_authenticate(entry));
-        join_all(
-            work.clone()
-                .map(|account| query_credit(&proxy, account, interval, &fetch_credit)),
-        )
-        .await;
-        if discover_models {
-            let refresh = work
-                .filter_map(|account| {
-                    let key = (
-                        account["id"].as_str()?.to_owned(),
-                        account["loginId"].as_str().unwrap_or_default().to_owned(),
-                    );
-                    (!cataloged.contains(&key)).then_some((account, key))
-                })
-                .collect::<Vec<_>>();
-            for (key, ok) in join_all(refresh.into_iter().map(|(account, key)| async {
-                (key, discovery::discover(&proxy, account).await.is_ok())
-            }))
-            .await
-            {
-                if ok {
-                    cataloged.insert(key);
+            .filter_map(|entry| Some((entry["id"].as_str()?, &entry["loginId"])))
+            .collect();
+        for account in accounts
+            .iter()
+            .filter(|entry| scheduler::can_authenticate(entry))
+        {
+            let Some(id) = account["id"].as_str() else {
+                continue;
+            };
+            for job in [Maintenance::Credit, Maintenance::Catalog] {
+                if job == Maintenance::Catalog
+                    && (!discover_models || discovery::snapshot(&proxy, account).is_some())
+                {
+                    continue;
                 }
+                let key = (id.to_owned(), job);
+                if !running.insert(key.clone()) {
+                    continue;
+                }
+                let account = account.clone();
+                let proxy = &proxy;
+                let fetch_credit = &fetch_credit;
+                pending.push(async move {
+                    match job {
+                        Maintenance::Credit => {
+                            query_credit(proxy, &account, interval, fetch_credit).await;
+                        }
+                        Maintenance::Catalog => {
+                            let _ = discovery::discover(proxy, &account, false).await;
+                        }
+                    }
+                    (key, account["loginId"].clone())
+                });
             }
         }
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {},
-            _ = login_changed.notified() => checkins.notify_one(),
-            _ = proxy.credit_schedule_changed.notified() => {},
+        let next_refresh = tokio::time::sleep(interval);
+        tokio::pin!(next_refresh);
+        loop {
+            tokio::select! {
+                _ = &mut next_refresh => break,
+                _ = proxy.credit_schedule_changed.notified() => break,
+                Some((key, login)) = pending.next() => {
+                    running.remove(&key);
+                    let reauthorized = logins.get(key.0.as_str()).is_some_and(|current| **current != login);
+                    let invalidated = key.1 == Maintenance::Credit && proxy.credit_pending.lock().unwrap()
+                        .get(&key.0).is_some_and(|slot| slot.invalidated.load(Ordering::Acquire));
+                    if reauthorized || invalidated {
+                        break;
+                    }
+                },
+            }
         }
     }
 }
@@ -257,7 +301,7 @@ fn clean_removed(proxy: &Proxy, ids: &HashSet<&str>) {
         .unwrap()
         .retain(|id, _| ids.contains(id.as_str()));
     proxy
-        .catalogs
+        .catalog_refresh
         .lock()
         .unwrap()
         .retain(|id, _| ids.contains(id.as_str()));
@@ -282,18 +326,13 @@ async fn query_credit<F: std::future::Future<Output = Value> + Send>(
     fetch_credit: impl Fn(Value) -> F,
 ) -> Value {
     let id = previous["id"].as_str().unwrap();
-    let slot = proxy
-        .credit_pending
-        .lock()
-        .unwrap()
-        .entry(id.to_owned())
-        .or_default()
-        .clone();
-    let mut recent = slot.lock().await;
+    let slot = credit_slot(proxy, id);
+    let mut recent = slot.recent.lock().await;
     let Some(account) = proxy.find_account(id) else {
         return json!({"ok":false,"error":"账号不存在"});
     };
-    if let Some((at, login, result)) = recent.as_ref() {
+    let invalidated = slot.invalidated.swap(false, Ordering::AcqRel);
+    if let Some((at, login, result)) = recent.as_ref().filter(|_| !invalidated) {
         if login == &account["loginId"] && at.elapsed() < freshness {
             return result.clone();
         }
@@ -306,6 +345,16 @@ async fn query_credit<F: std::future::Future<Output = Value> + Send>(
     record_credit(proxy, &account, &result, checked_at);
     *recent = Some((Instant::now(), account["loginId"].clone(), result.clone()));
     result
+}
+
+fn credit_slot(proxy: &Proxy, id: &str) -> CreditSlot {
+    proxy
+        .credit_pending
+        .lock()
+        .unwrap()
+        .entry(id.to_owned())
+        .or_default()
+        .clone()
 }
 
 pub(super) fn record_credit(proxy: &Proxy, account: &Value, result: &Value, checked_at: i64) {
@@ -325,6 +374,7 @@ pub(super) fn record_credit(proxy: &Proxy, account: &Value, result: &Value, chec
                 entry.credit = Some(result.clone());
             }
         }
+        true
     });
 }
 
@@ -358,14 +408,24 @@ pub(super) async fn manual_checkin(
     };
     let result = checkin::checkin_account(&account).await;
     record_checkin(&proxy, &account, &checkin::date_str(None), &result);
-    if result["result"] == "success" {
-        let slot = proxy.credit_pending.lock().unwrap().get(id).cloned();
-        if let Some(slot) = slot {
-            *slot.lock().await = None;
-        }
-        proxy.credit_schedule_changed.notify_one();
-    }
     Json(result).into_response()
+}
+
+pub(super) async fn manual_checkin_all(
+    State(proxy): State<Proxy>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let body = body.map_or(Value::Null, |Json(value)| value);
+    let variant = body["variant"]
+        .as_str()
+        .map(|name| WbVariant::parse(Some(name)));
+    let respect_window = body["respectWindow"] == true;
+    Json(
+        checkin::run_checkin_all_with(variant, respect_window, |account, result| {
+            record_checkin(&proxy, account, &checkin::date_str(None), result);
+        })
+        .await,
+    )
 }
 
 #[cfg(test)]
@@ -375,17 +435,12 @@ mod tests {
     #[tokio::test]
     async fn login_wakes_maintenance_and_duplicate_events_share_the_credit_result() {
         let directory = tempfile::tempdir().unwrap();
-        let proxy =
-            Arc::new(super::super::Server::new(directory.path().into(), String::new()).unwrap());
-        let wake = Arc::new(Notify::new());
-        let checkins = Arc::new(Notify::new());
+        let proxy = Arc::new(super::super::Server::new(directory.path().into()).unwrap());
         let (calls, mut seen) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn({
             let proxy = proxy.clone();
-            let wake = wake.clone();
-            let checkins = checkins.clone();
             async move {
-                run_account_updates(proxy, checkins, &wake, |account: Value| {
+                run_account_updates(proxy, |account: Value| {
                     calls.send(account["loginId"].clone()).unwrap();
                     std::future::ready(json!({"ok":true,"balance":20}))
                 })
@@ -404,7 +459,7 @@ mod tests {
         };
         save("first-login");
         for _ in 0..3 {
-            wake.notify_one();
+            proxy.credit_schedule_changed.notify_one();
         }
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), seen.recv())
@@ -412,16 +467,15 @@ mod tests {
                 .unwrap(),
             Some(json!("first-login"))
         );
-        checkins.notified().await;
 
         // A repeat while the credit result is fresh does no second request.
-        wake.notify_one();
+        proxy.credit_schedule_changed.notify_one();
         assert!(tokio::time::timeout(Duration::from_millis(50), seen.recv())
             .await
             .is_err());
 
         save("re-authorized");
-        wake.notify_one();
+        proxy.credit_schedule_changed.notify_one();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), seen.recv())
                 .await
@@ -429,6 +483,118 @@ mod tests {
             Some(json!("re-authorized"))
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_new_account_can_refresh_while_another_accounts_request_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Arc::new(super::super::Server::new(dir.path().to_owned()).unwrap());
+        let path = dir.path().join("accounts.json");
+        let stalled = json!({"id":"stalled","access_token":"mock"});
+        super::super::write_state(&path, &json!([stalled])).unwrap();
+        let (calls, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_account_updates(proxy.clone(), move |account: Value| {
+            let calls = calls.clone();
+            async move {
+                calls.send(account["id"].clone()).unwrap();
+                if account["id"] == "stalled" {
+                    std::future::pending::<()>().await;
+                }
+                json!({"ok":true})
+            }
+        }));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), seen.recv())
+                .await
+                .unwrap(),
+            Some(json!("stalled"))
+        );
+        super::super::write_state(&path, &json!([stalled, {"id":"new","access_token":"mock"}]))
+            .unwrap();
+        proxy.credit_schedule_changed.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), seen.recv())
+                .await
+                .unwrap(),
+            Some(json!("new"))
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn checkin_results_update_timestamps_and_an_award_refreshes_only_that_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Arc::new(super::super::Server::new(dir.path().to_owned()).unwrap());
+        let accounts = json!([
+            {"id":"signed", "loginId":"session", "access_token":"mock"},
+            {"id":"other", "loginId":"other-session", "access_token":"mock"},
+        ]);
+        super::super::write_state(&dir.path().join("accounts.json"), &accounts).unwrap();
+        let account = &accounts[0];
+        let today = checkin::date_str(None);
+        record_checkin(
+            &proxy,
+            account,
+            &today,
+            &json!({"ok":true,"todayCheckedIn":false}),
+        );
+        let checked_at = proxy.observations.lock().unwrap()["signed"]
+            .checkin_at
+            .unwrap();
+        record_checkin(
+            &proxy,
+            account,
+            &today,
+            &json!({"ok":false,"todayCheckedIn":true,"error":"offline"}),
+        );
+        {
+            let states = proxy.observations.lock().unwrap();
+            assert_eq!(states["signed"].checkin, Some((today.clone(), false)));
+            assert_eq!(states["signed"].checkin_at, Some(checked_at));
+            assert_eq!(
+                states["signed"].checkin_error.as_ref().unwrap().1,
+                "offline"
+            );
+        }
+        let (calls, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_account_updates(proxy.clone(), move |account: Value| {
+            calls.send(account["id"].clone()).unwrap();
+            std::future::ready(json!({"ok":true,"balance":20}))
+        }));
+        assert!(tokio::time::timeout(Duration::from_secs(2), async {
+            seen.recv().await.unwrap();
+            seen.recv().await.unwrap();
+        })
+        .await
+        .is_ok());
+        record_checkin(&proxy, account, &today, &json!({"result":"success"}));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), seen.recv())
+                .await
+                .unwrap(),
+            Some(json!("signed"))
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(40), seen.recv())
+            .await
+            .is_err());
+        record_checkin(
+            &proxy,
+            account,
+            &today,
+            &json!({"ok":true,"todayCheckedIn":false}),
+        );
+        record_checkin(&proxy, account, &today, &json!({"result":"already"}));
+        assert!(tokio::time::timeout(Duration::from_millis(40), seen.recv())
+            .await
+            .is_err());
+        task.abort();
+        let _ = task.await;
+        proxy.flush().await;
+        let restarted = super::super::Server::new(dir.path().to_owned()).unwrap();
+        let states = restarted.observations.lock().unwrap();
+        assert_eq!(states["signed"].checkin, Some((today, true)));
+        assert!(states["signed"].checkin_at.unwrap() >= checked_at);
+        assert!(states["signed"].checkin_error.is_none());
     }
 
     #[test]

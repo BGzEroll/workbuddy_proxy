@@ -2,60 +2,62 @@
 
 ## 部署
 
-`docker compose up -d --build` 在同一个容器内启动代理和 WebUI，默认监听 `0.0.0.0:8080`。健康检查访问 `GET /health`。Docker 以非 root 用户运行，并把 `gateway_data` 数据卷挂载到 `/app/data`。目录名沿用已有部署的数据卷定义，升级时保留原 Compose 项目名或挂载原卷。
+执行 `docker compose up -d --build`，访问 `http://服务器IP:8080`。默认时区为 `Asia/Shanghai`。修改访问端口时只改 Compose 的宿主机端口，例如 `"18081:8080"`。容器固定使用 8080，以非 root 用户运行，`GET /health` 用于健康检查。
 
-| 环境变量 | 用途 |
-| --- | --- |
-| `WB_PORT` | 默认 8080，Compose 用于容器监听和宿主机端口 |
-| `WB_GATEWAY_KEY` | 可选固定值，只有标准模型 API 使用。设置后通过 `Authorization: Bearer <key>` 发送 |
-| `WB_READ_TIMEOUT` | 推理读取空闲超时，默认 900 秒，连接超时 10 秒 |
-| `TZ` | 本地时区，自动签到时间按此计算 |
-| `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` | 可选出站代理 |
-| `WB_SWITCH_HOME` | 二进制直跑时可指定存储根，Compose 中使用 `/app/data` |
+代理、WebUI 和维护任务都在一个容器内运行，无需预先准备配置文件、API Key、Docker 网络或外部数据库。容器通过宿主环境提供的常规网络路径访问 WorkBuddy。
 
-账号和配置位于存储根下的 `.wb-switch/`。备份整个卷即可保留登录状态、模型与账号顺序、自动化设置、积分和签到状态及请求日志。导出的账号备份含登录凭据。WebUI 无需管理员登录，适用于自己的可信局域网。
+数据保存在 `gateway_data` 卷的 `/app/data/.wb-switch/`。升级时保留原 Compose 项目名或继续挂载原卷。旧部署通过 `WB_GATEWAY_KEY` 和 `WB_READ_TIMEOUT` 提供的值可在首次升级时随原配置一起迁移，随后可在 WebUI 修改并从部署配置移除旧变量。备份整个数据卷可以保留凭据和运行设置。WebUI 适用于可信局域网。
 
-## 账号与自动化
+## 账号与模型
 
-- 国内版支持 OAuth 扫码、积分、签到。国际版使用网页授权，支持积分和 Token 刷新。国际版当前无签到接口。
-- 逐个完成 OAuth 即可保存多个账号。模型编辑页中选择同档位、确实有模型授权的账号，用「上移」调整优先级。旧版本的单账号模型配置会读成只有一个账号的优先列表。
-- 模型按顺序选中已登记、启用且凭据可用的首个账号。只有确认连接建立失败时才尝试后续账号。收到上游响应后，无论是 401、402、403、429 还是生成期间的网络异常，都返回对应错误。收到 `Retry-After` 时会将其转发给调用端。
-- 账号管理页的「禁用推理」用于暂停该账号的模型请求。签到偏好在自动化页单独设置。自动签到默认开启，默认全天可签到。保存的关闭设置和账号排除列表会跨重启保留。容器启动时核验，之后后台按签到时间段调度。可以按账号手动签到，也可以在自动化页一键签到。
-- OAuth 登录、导入和重新授权入库后会唤醒维护任务。积分间隔默认 30 分钟，可在 WebUI 调整。查询失败时，页面同时显示最后成功的余额与最近失败的时间和原因。
-- 保活独立检查 Token 到期时间和保活设置。签到、积分和推理使用同一个账号刷新锁。关闭浏览器后任务继续运行。
-- 请求日志默认保留 200 条，可在 WebUI 调整。日志与账号观测状态有变动时由后台约每 5 秒原子写入，正常关闭时再保存一次。日志只记录请求元数据。
+- 国内版支持 OAuth 扫码、自动及手动签到。国际版使用网页授权，也支持积分和 Token 刷新。签到默认开启且全天可签，可在自动化页设置时间窗口或排除账号。
+- 新登录后启动签到和积分维护。自动、手动或一键签到成功后更新签到状态并唤醒该账号的积分刷新。若查询失败，仍展示最后一次成功的余额和最近错误。
+- 在「模型与请求」选择账号可浏览最后一次成功的目录及更新时间，可以手动刷新、批量添加、手工填写上游模型 ID 或调整对外别名。开启后台预取后，登录后的目录也会保存在数据卷中。候选目录和实际调用权限分别记录。常规 API 调用或 WebUI 测试成功后，按账号、上游模型和当前登录身份记录验证结果。
+- 模型编辑页按优先级选择同档位授权账号。候选账号停用后不再接收新请求，已开始的推理使用原账号。发送前可在连接建立失败时尝试下一账号。收到上游响应后，拒绝、额度、限流及生成期间的错误按原请求返回。
 
-## 模型发现
+## 运行配置
 
-在「模型与请求」选择账号后查询模型目录，可以按上游真实 ID 批量添加，也可填写对外别名。选择同一模型的其他账号时，可将其加入现有优先列表。模型验证可指定账号，实际调用成功或明确拒绝访问时记录该账号的结果。
-
-国内版通过 `/console/enterprises/personal/models` 读取目录。国际版查询 `/v2/enterprises/personal/models`，收到 HTTP 404 时再尝试 `/console/enterprises/personal/models`。目录显示上游提供的 ID、名称、描述、工具、推理、图片和上下文上限等信息。调用权限需通过实际推理确认。可以在自动化设置中允许新账号登录后预取目录。查询失败时仍可手动添加模型。
+- 「模型与请求」的 API 接入区显示协议、Base URL、模型 ID 和 curl 示例。可设置、修改、清空或复制固定 Key，保存后立即生效。
+- 「自动化」管理自动签到、时间窗口、账号排除、Token 保活、积分刷新周期、模型目录预取、日志条数和 SSE 读取空闲超时。默认每 30 分钟查询积分，最多保留 200 条请求日志。
+- 推理连接超时为 10 秒，读取空闲超时默认 900 秒，没有固定请求总时限。新请求使用保存后的超时设置。代理每 15 秒发送 SSE 保活，断开客户端连接会取消该次上游推理。
+- 请求日志只保留元数据，后台每 5 秒批量保存变更，正常关闭时补写。
 
 ## 调用标准 API
 
-`GET /v1/models` 返回已启用且有可选账号的模型 ID。下面调用其中一个实际已配置的 ID。
+模型请求使用 `GET /v1/models` 和 `POST /v1/chat/completions`。Base URL 为 WebUI 访问地址加 `/v1`。API Key 留空时可直接访问，设置后使用 `Authorization: Bearer <key>`。
 
 ```bash
 curl http://服务器IP:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"你好"}],"stream":true}'
+  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-如果配置了固定 Key，再加上 `-H "Authorization: Bearer $WB_GATEWAY_KEY"`。省略 `stream` 或传 `false` 会返回普通 JSON。
+代理使用 WorkBuddy 的原生 Chat Completions 流，保留消息、工具定义、并行工具片段、Tool Call ID、推理字段和用量。非流式调用组装为普通 JSON。流在收到所请求 choice 的结束状态和 `[DONE]` 后完成。即使最后一个 choice 已结束，后续用量事件仍会转发。WorkBuddy 国内版实测 `n: 2` 只返回一个 choice，代理会报告数量不符。
 
-代理向 WorkBuddy 的 `/v2/chat/completions` 请求上游 SSE。保留消息、工具定义、并行工具片段、思考字段和用量。流式客户端可显式传入 `stream_options.include_usage: true`。非流式请求组装成同协议的 JSON，并默认向上游请求用量。所有请求的 choice 均结束且收到 `[DONE]` 后才记录成功。配置模型别名时根据映射替换出站模型 ID。上下文和系统提示词按原请求传递。缓存或用量字段在上游返回时保留，支持程度由实际模型决定。代理到下游的 SSE 保活间隔为 15 秒。上游推理连接按读取空闲计时，客户端断开会取消对应请求。
+国内版 `deepseek-v4-flash` 已实测支持 `user`、`system`、助手历史、单工具、并行工具及工具结果回传，并分别接受 `none`、`low`、`medium`、`high`、`xhigh`、`max` 推理档位。实际推理内容和缓存用量以模型返回为准。加入 `developer` 消息时，上游返回 `11128` 渠道校验失败。代理保留原始消息角色及顺序，并转发上游错误码和请求 ID。
 
-真实国内版账号已验证 `deepseek-v4-flash` 接受 `reasoning_effort: "max"`。携带 `developer` 消息的最小请求返回 `11128` 渠道校验失败。代理保留该消息角色，并返回上游错误码及可用的上游请求 ID。使用该上游时，发起端可选择生成它接受的消息角色。 [国内推理参考](https://github.com/Zhengyuuuui/workbuddy2api/blob/2f0b20a/server/codebuddy_client_demo.py) · [国际推理参考](https://github.com/Zhengyuuuui/workbuddy2api/blob/2f0b20a/server/workbuddy_ai_client_demo.py)
+## 客户端兼容性
 
-## 测试
+| 客户端 | 直连方式与实测边界 |
+| --- | --- |
+| Hermes Agent | 自定义 Provider 选 Chat Completions，填写 WebUI 显示的地址和模型。[Hermes Provider 文档](https://hermes-agent.nousresearch.com/docs/developer-guide/adding-providers) |
+| OpenCode | 自定义 OpenAI 兼容 Provider 选 Chat Completions。[OpenCode Provider 文档](https://opencode.ai/docs/providers/#custom) |
+| DeepSeek Harness | 自定义 Provider 可选 OpenAI Chat Completions。完整 Agent 任务对真实 WorkBuddy 的实测仍有 `11128` 渠道限制。[DeepSeek Harness Provider 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md) |
+| Codex | 自定义模型 Provider 使用 Responses。当前 Chat Completions 不能直接作为其原生模型 Provider。[Codex 配置参考](https://developers.openai.com/codex/config-reference) |
+| Claude Code | 网关模型调用使用 Anthropic Messages 等受支持的协议。当前 Chat Completions 不能直接作为其原生网关。[Claude Code 网关文档](https://code.claude.com/docs/en/llm-gateway-protocol#api-formats) |
+
+本轮保留 Chat Completions 原生路径。Responses 和 Messages 还需要定义跨协议的消息、推理及工具事件转换，并分别验证真实客户端的多轮行为。现有 Chat Completions 入口覆盖已支持该协议的客户端。
+
+## 验证
 
 ```bash
 npm ci
 npm run build
 npm test
 cargo fmt -p wb-switch-core -p wb-switch-server -- --check
-cargo clippy -p wb-switch-core -p wb-switch-server --all-targets
-cargo test -p wb-switch-core -p wb-switch-server
+cargo clippy --locked -p wb-switch-core -p wb-switch-server --all-targets -- -D warnings
+cargo test --locked -p wb-switch-core -p wb-switch-server
+docker compose up -d --build
 ```
 
-Rust 测试使用临时账号数据和本地 Mock 推理服务，直接通过标准 HTTP 接口检查多账号选择、上游错误、请求取消、长上下文、SSE、工具调用、思考字段和用量。原有 core 测试覆盖了账号格式、并发刷新与签到窗口调度。
+Rust 测试直接访问标准 HTTP API 和本地 Mock WorkBuddy，覆盖账号与登录身份隔离、目录恢复、模型验证、请求取消、SSE 分片、长流、工具调用及错误。运行测试无需下游网关账号。

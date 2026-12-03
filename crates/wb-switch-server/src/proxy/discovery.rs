@@ -1,21 +1,29 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{extract::State, http::StatusCode, Json};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 use wb_switch_core::modules::{account, config, refresh, variant::WbVariant};
 
 use super::{scheduler, ApiError, Proxy};
 
-#[derive(Default)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Catalog {
-    fetched: Option<Instant>,
-    login: Value,
-    models: Vec<Value>,
+    pub(super) fetched_at: i64,
+    pub(super) models: Vec<Value>,
 }
 
-pub(super) type CatalogSlot = Arc<Mutex<Catalog>>;
+pub(super) fn snapshot(proxy: &Proxy, account: &Value) -> Option<Catalog> {
+    let id = account["id"].as_str()?;
+    proxy
+        .observations
+        .lock()
+        .unwrap()
+        .get(id)
+        .filter(|observation| observation.login == account["loginId"])?
+        .catalog
+        .clone()
+}
 
 pub(super) async fn models(
     State(proxy): State<Proxy>,
@@ -25,41 +33,82 @@ pub(super) async fn models(
     let account = proxy
         .find_account(id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "account_not_found", "账号不存在"))?;
-    let models = discover(&proxy, &account).await?;
-    Ok(Json(
-        json!({"provider": account::variant_of(&account), "models": models}),
-    ))
+    let provider = account::variant_of(&account);
+    let existing = snapshot(&proxy, &account);
+    if body["refresh"] != true {
+        if let Some(catalog) = existing {
+            return Ok(Json(json!({
+                "provider": provider, "models": catalog.models, "fetched_at": catalog.fetched_at,
+            })));
+        }
+    }
+    if body["cached_only"] == true {
+        return Ok(Json(
+            json!({"provider": provider, "models": [], "fetched_at": null}),
+        ));
+    }
+    let (catalog, refresh_error) = match discover(&proxy, &account, body["refresh"] == true).await {
+        Ok(catalog) => (catalog, None),
+        Err(error) => {
+            let Some(catalog) = proxy
+                .find_account(id)
+                .filter(|current| current["loginId"] == account["loginId"])
+                .and_then(|current| snapshot(&proxy, &current))
+            else {
+                return Err(error);
+            };
+            (catalog, Some(error.message))
+        }
+    };
+    Ok(Json(json!({
+        "provider": provider, "models": catalog.models, "fetched_at": catalog.fetched_at,
+        "refresh_error": refresh_error,
+    })))
 }
 
-pub(super) async fn discover(proxy: &Proxy, previous: &Value) -> Result<Vec<Value>, ApiError> {
+pub(super) async fn discover(
+    proxy: &Proxy,
+    previous: &Value,
+    refresh_catalog: bool,
+) -> Result<Catalog, ApiError> {
     let id = previous["id"].as_str().unwrap();
+    let requested_at = config::now_ms();
     let slot = proxy
-        .catalogs
+        .catalog_refresh
         .lock()
         .unwrap()
         .entry(id.to_owned())
         .or_default()
         .clone();
-    let mut catalog = slot.lock().await;
+    let _request = slot.lock().await;
     let account = proxy
         .find_account(id)
-        .filter(scheduler::can_authenticate)
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "account_unavailable",
-                "账号需要重新登录",
-            )
-        })?;
-    if catalog.login == account["loginId"]
-        && catalog
-            .fetched
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-    {
-        return Ok(catalog.models.clone());
+        .filter(|current| current["loginId"] == previous["loginId"])
+        .ok_or_else(account_changed)?;
+    if let Some(catalog) = snapshot(proxy, &account) {
+        if !refresh_catalog || catalog.fetched_at >= requested_at {
+            return Ok(catalog);
+        }
     }
-    let login = account["loginId"].clone();
-    let current = refresh::ensure_fresh_token(account, &config::load_checkin_config()).await;
+    if !scheduler::can_authenticate(&account) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "account_unavailable",
+            "账号需要重新登录",
+        ));
+    }
+    let current =
+        refresh::ensure_fresh_token(account.clone(), &config::load_checkin_config()).await;
+    if current["loginId"] != account["loginId"] {
+        return Err(account_changed());
+    }
+    if !scheduler::can_authenticate(&current) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "account_unavailable",
+            "账号需要重新登录",
+        ));
+    }
     let provider = account::variant_of(&current);
     let base = scheduler::base(proxy, id, provider);
     let paths: &[&str] = match provider {
@@ -72,7 +121,7 @@ pub(super) async fn discover(proxy: &Proxy, previous: &Value) -> Result<Vec<Valu
     let mut paths = paths.iter().peekable();
     while let Some(path) = paths.next() {
         let mut request = proxy
-            .client
+            .client()
             .get(format!("{base}{path}"))
             .timeout(Duration::from_secs(30));
         for (name, value) in account::build_auth_headers(&current) {
@@ -99,24 +148,27 @@ pub(super) async fn discover(proxy: &Proxy, previous: &Value) -> Result<Vec<Valu
                 "WorkBuddy 返回了无法识别的模型目录",
             )
         })?;
-        if !proxy
-            .find_account(id)
-            .is_some_and(|account| account["loginId"] == login)
-        {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "account_changed",
-                "账号已变化，请重新发现",
-            ));
-        }
-        *catalog = Catalog {
-            fetched: Some(Instant::now()),
-            login,
-            models: models.clone(),
+        let catalog = Catalog {
+            fetched_at: config::now_ms(),
+            models,
         };
-        return Ok(models);
+        if !proxy.observe_account(&account, |entry| {
+            entry.catalog = Some(catalog.clone());
+            true
+        }) {
+            return Err(account_changed());
+        }
+        return Ok(catalog);
     }
     unreachable!("each WorkBuddy variant has a model catalog path")
+}
+
+fn account_changed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "account_changed",
+        "账号已变化，请重新发现",
+    )
 }
 
 fn parse(body: &Value) -> Option<Vec<Value>> {

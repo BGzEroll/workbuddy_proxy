@@ -94,7 +94,7 @@ pub(super) async fn send(
         let url = format!("{}/v2/chat/completions", base(proxy, id, model.provider));
         let mut headers = account::build_auth_headers(&current);
         headers.insert("Accept".into(), "text/event-stream".into());
-        let mut upstream = proxy.client.post(url);
+        let mut upstream = proxy.client().post(url);
         for (key, value) in headers {
             upstream = upstream.header(key, value);
         }

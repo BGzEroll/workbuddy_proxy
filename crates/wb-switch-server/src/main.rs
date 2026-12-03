@@ -151,25 +151,25 @@ async fn main() {
     }
 }
 
+const PROXY_PORT: u16 = 8080;
+
 async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let server_mode = std::env::var("WB_SERVER_MODE").as_deref() == Ok("true");
     let mut port = if server_mode {
-        server_port()?
+        PROXY_PORT
     } else {
         default_port()
     };
-    if let Some(i) = args.iter().position(|a| a == "--port") {
-        if let Some(p) = args.get(i + 1).and_then(|p| p.parse::<u16>().ok()) {
-            port = p;
+    if !server_mode {
+        if let Some(i) = args.iter().position(|a| a == "--port") {
+            if let Some(p) = args.get(i + 1).and_then(|p| p.parse::<u16>().ok()) {
+                port = p;
+            }
         }
     }
 
-    let host = if server_mode {
-        std::env::var("WB_BIND_HOST").unwrap_or_else(|_| "0.0.0.0".into())
-    } else {
-        "127.0.0.1".into()
-    };
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    let host = if server_mode { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
     println!("workbuddy-switch v{}", update::APP_VERSION);
     println!("webui: http://{addr}");
@@ -188,18 +188,12 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn server_port() -> Result<u16, std::num::ParseIntError> {
-    std::env::var("WB_PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse()
-}
-
 async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
     reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(3))
         .build()?
-        .get(format!("http://127.0.0.1:{}/health", server_port()?))
+        .get(format!("http://127.0.0.1:{}/health", PROXY_PORT))
         .send()
         .await?
         .error_for_status()?;

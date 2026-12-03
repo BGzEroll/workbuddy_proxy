@@ -50,8 +50,9 @@ impl Fixture {
             ]),
         )
         .unwrap();
-        let mut server = Server::new(directory.path().into(), key.into()).unwrap();
-        server.client = Client::builder()
+        let mut server = Server::new(directory.path().into()).unwrap();
+        server.settings.get_mut().unwrap().api_key = Some(key.into());
+        *server.client.get_mut().unwrap() = Client::builder()
             .no_proxy()
             .read_timeout(read_timeout)
             .retry(reqwest::retry::never())
@@ -107,8 +108,9 @@ impl Fixture {
             .client
             .post(format!("{}/v1/chat/completions", self.base))
             .json(&body);
-        if !self.proxy.key.is_empty() {
-            req = req.bearer_auth(&self.proxy.key);
+        let key = self.proxy.settings.lock().unwrap().api_key().to_owned();
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
         }
         req.send().await.unwrap()
     }
@@ -524,14 +526,20 @@ async fn stream_waits_for_all_choices_trailing_usage_and_done() {
 }
 
 #[tokio::test]
-async fn model_catalog_is_account_scoped_and_verification_requires_a_real_test() {
+async fn model_catalog_snapshots_are_recoverable_and_inference_verifies_access() {
     let count = Arc::new(AtomicUsize::new(0));
     let catalog = {
         let count = count.clone();
         move |headers: HeaderMap| {
             let count = count.clone();
             async move {
-                count.fetch_add(1, Ordering::Relaxed);
+                if count.fetch_add(1, Ordering::Relaxed) >= 2 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"message":"catalog offline"})),
+                    )
+                        .into_response();
+                }
                 let id = match headers[header::AUTHORIZATION].to_str().unwrap() {
                     "Bearer first-test-token" => "mock-native",
                     "Bearer second-test-token" => "other-model",
@@ -539,7 +547,7 @@ async fn model_catalog_is_account_scoped_and_verification_requires_a_real_test()
                 };
                 Json(
                     json!({"code":0,"data":{"models":[{"id":id,"name":"Display name","descriptionZh":"模型","supportsToolCall":true,"supportsImages":false,"maxInputTokens":1000}]}}),
-                )
+                ).into_response()
             }
         }
     };
@@ -547,13 +555,14 @@ async fn model_catalog_is_account_scoped_and_verification_requires_a_real_test()
         .route("/console/enterprises/personal/models", get(catalog))
         .route(
             "/v2/chat/completions",
-            post(|headers: HeaderMap| async move {
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 if headers[header::AUTHORIZATION] == "Bearer second-test-token" {
-                    (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({"code":403,"message":"model access denied"})),
-                    )
-                        .into_response()
+                    let code = if body["messages"][0]["content"] == "generic forbidden" {
+                        "forbidden"
+                    } else {
+                        "model_access_denied"
+                    };
+                    (StatusCode::FORBIDDEN, Json(json!({"error":{"code":code}}))).into_response()
                 } else {
                     response_stream(chunks())
                 }
@@ -576,11 +585,68 @@ async fn model_catalog_is_account_scoped_and_verification_requires_a_real_test()
     assert_eq!(first["models"][0]["multimodal"], false);
     assert_eq!(second["models"][0]["id"], "other-model");
 
+    assert!(fixture
+        .proxy
+        .observations
+        .lock()
+        .unwrap()
+        .values()
+        .all(|entry| entry.tests.is_empty()));
+    let first_id = fixture.proxy.find_account("first").unwrap();
     assert_eq!(
         fixture.chat(chat_body(false)).await.status(),
         StatusCode::OK
     );
-    assert!(fixture.proxy.observations.lock().unwrap().is_empty());
+    let verified_at = fixture.proxy.observations.lock().unwrap()["first"].tests["mock-native"].1;
+    fixture.proxy.flush().await;
+    assert!(fixture
+        .chat(chat_body(true))
+        .await
+        .text()
+        .await
+        .unwrap()
+        .contains("[DONE]"));
+    assert!(!fixture.proxy.observations_dirty.load(Ordering::Acquire));
+    assert_eq!(
+        fixture.proxy.observations.lock().unwrap()["first"].tests["mock-native"].1,
+        verified_at
+    );
+
+    let restarted = Arc::new(Server::new(fixture.proxy.directory.clone()).unwrap());
+    assert_eq!(
+        discovery::snapshot(&restarted, &first_id)
+            .unwrap()
+            .fetched_at,
+        first["fetched_at"].as_i64().unwrap()
+    );
+    let refresh: Value = fixture
+        .client
+        .post(format!("{}/api/proxy/discovery", fixture.base))
+        .json(&json!({"accountId":"first","refresh":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refresh["models"], first["models"]);
+    assert_eq!(refresh["fetched_at"], first["fetched_at"]);
+    assert_eq!(refresh["refresh_error"], "catalog offline");
+
+    let mut generic = chat_body(false);
+    generic["account_id"] = json!("second");
+    generic["messages"][0]["content"] = json!("generic forbidden");
+    let response = fixture
+        .client
+        .post(format!("{}/api/proxy/test", fixture.base))
+        .json(&generic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(fixture.proxy.observations.lock().unwrap()["second"]
+        .tests
+        .is_empty());
     for (id, status, expected) in [
         ("first", StatusCode::OK, "verified"),
         ("second", StatusCode::FORBIDDEN, "denied"),
@@ -600,6 +666,21 @@ async fn model_catalog_is_account_scoped_and_verification_requires_a_real_test()
             expected
         );
     }
+    let accounts_path = fixture.proxy.directory.join("accounts.json");
+    let mut accounts = fixture.proxy.accounts();
+    accounts[0]["loginId"] = json!("new-login");
+    write_state(&accounts_path, &accounts).unwrap();
+    assert!(discovery::snapshot(&fixture.proxy, &accounts[0]).is_none());
+    let status: Value = fixture
+        .client
+        .get(format!("{}/api/proxy/status", fixture.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["account_status"]["first"]["model_tests"].is_null());
 }
 
 #[tokio::test]
@@ -734,4 +815,49 @@ async fn progressing_stream_can_outlast_read_timeout_and_idle_stream_fails() {
             "{body}"
         );
     }
+}
+
+#[tokio::test]
+async fn partial_settings_updates_hot_reload_key_and_survive_restart() {
+    let fixture = Fixture::start(None, None, "original").await;
+    let update = |patch| {
+        fixture
+            .client
+            .post(format!("{}/api/proxy/settings", fixture.base))
+            .json(&patch)
+            .send()
+    };
+    let (key, tuning) = tokio::join!(
+        update(json!({"api_key":"updated"})),
+        update(json!({"read_timeout_seconds":11,"credit_refresh_minutes":25})),
+    );
+    assert_eq!(key.unwrap().status(), StatusCode::OK);
+    assert_eq!(tuning.unwrap().status(), StatusCode::OK);
+    let models = format!("{}/v1/models", fixture.base);
+    for (value, expected) in [("original", 401), ("updated", 200)] {
+        assert_eq!(
+            fixture
+                .client
+                .get(&models)
+                .bearer_auth(value)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    let restarted = Server::new(fixture.proxy.directory.clone()).unwrap();
+    let state = restarted.settings.lock().unwrap().clone();
+    assert_eq!(state.api_key(), "updated");
+    assert_eq!(state.read_timeout(), 11);
+    assert_eq!(state.credit_refresh_minutes, 25);
+    assert_eq!(
+        update(json!({"api_key":""})).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.client.get(&models).send().await.unwrap().status(),
+        StatusCode::OK
+    );
 }

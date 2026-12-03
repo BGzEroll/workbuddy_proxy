@@ -30,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /usr/local/bin/wb-switch /usr/local/bin/wb-switch
 WORKDIR /app
 USER 10001:10001
-ENV WB_SERVER_MODE=true WB_BIND_HOST=0.0.0.0 WB_PORT=8080 WB_SWITCH_HOME=/app/data
+ENV WB_SERVER_MODE=true WB_SWITCH_HOME=/app/data TZ=Asia/Shanghai
 EXPOSE 8080
 HEALTHCHECK --interval=20s --timeout=4s --retries=3 CMD ["wb-switch", "healthcheck"]
 ENTRYPOINT ["wb-switch", "serve"]

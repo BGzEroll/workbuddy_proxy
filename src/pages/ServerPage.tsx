@@ -32,10 +32,11 @@ type Model = {
 type ProxySettings = {
   models: Model[]; disabled_accounts: string[];
   credit_refresh_minutes: number; log_limit: number; discover_models: boolean;
+  api_key?: string | null; read_timeout_seconds?: number | null;
 };
 type Candidate = Pick<Model, "id" | "context_length" | "max_output_tokens" | "tools" | "reasoning" | "multimodal">
   & { name?: string; description?: string };
-type ModelCatalog = { provider: Provider; models: Candidate[] };
+type ModelCatalog = { provider: Provider; models: Candidate[]; fetched_at: number | null; refresh_error?: string };
 type TestState = ["verified" | "denied", number];
 type RequestLog = {
   at: number; id: string; model: string; upstream_model: string; provider: Provider;
@@ -138,9 +139,8 @@ export default function ServerPage() {
     void proxy<ProxySettings>("settings").then(setConfig).catch((cause) => setError(asError(cause)));
   }, []);
 
-  async function save(settings: ProxySettings) {
-    await proxy("settings", settings);
-    setConfig(settings);
+  async function save(settings: Partial<ProxySettings>) {
+    setConfig(await proxy<ProxySettings>("settings", settings));
     await refreshStatus();
   }
 
@@ -175,7 +175,7 @@ export default function ServerPage() {
 type PanelProps = {
   status: ProxyStatus;
   config: ProxySettings;
-  save: (settings: ProxySettings) => Promise<void>;
+  save: (settings: Partial<ProxySettings>) => Promise<void>;
   refreshStatus: () => Promise<void>;
 };
 
@@ -203,7 +203,6 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
     const result = await checkin(account.id);
     if (result.result === "success") {
       toast.success("签到成功");
-      await store.refreshCredits([account.id]);
     } else if (result.result === "already") {
       toast.info("今日已签到");
     } else {
@@ -214,7 +213,7 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
 
   function toggleAccount(id: string) {
     const disabled = config.disabled_accounts.includes(id);
-    return save({ ...config, disabled_accounts: disabled
+    return save({ disabled_accounts: disabled
       ? config.disabled_accounts.filter((entry) => entry !== id)
       : [...config.disabled_accounts, id],
     });
@@ -277,13 +276,14 @@ function MaintenanceSettings({ status, config, save }: PanelProps) {
   const [minutes, setMinutes] = useState(config.credit_refresh_minutes);
   const [limit, setLimit] = useState(config.log_limit);
   const [discover, setDiscover] = useState(config.discover_models);
+  const [timeout, setTimeoutSeconds] = useState(config.read_timeout_seconds ?? 900);
   const [saving, setSaving] = useState(false);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setSaving(true);
     try {
-      await save({ ...config, credit_refresh_minutes: minutes, log_limit: limit, discover_models: discover });
+      await save({ credit_refresh_minutes: minutes, log_limit: limit, discover_models: discover, read_timeout_seconds: timeout });
       toast.success("自动化设置已保存");
     } catch (error) {
       toast.error(asError(error));
@@ -296,6 +296,7 @@ function MaintenanceSettings({ status, config, save }: PanelProps) {
     <h2 className="font-semibold">后台维护</h2>
     <form className="flex flex-wrap items-end gap-3 text-sm" onSubmit={(event) => void submit(event)}>
       <label>积分刷新间隔（分钟）<Input type="number" min={1} max={1440} required value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} /></label>
+      <label>SSE 读取空闲超时（秒）<Input type="number" min={1} required value={timeout} onChange={(event) => setTimeoutSeconds(Number(event.target.value))} /></label>
       <label>请求日志保留条数<Input type="number" min={1} required value={limit} onChange={(event) => setLimit(Number(event.target.value))} /></label>
       <label className="flex items-center gap-2 py-2"><input type="checkbox" checked={discover} onChange={(event) => setDiscover(event.target.checked)} />新登录时查模型目录</label>
       <Button disabled={saving}>保存设置</Button>
@@ -311,6 +312,82 @@ function MaintenanceSettings({ status, config, save }: PanelProps) {
   </section>;
 }
 
+async function copyConnectionValue(value: string) {
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(value);
+    } else {
+      const input = document.createElement("textarea");
+      input.value = value;
+      input.style.position = "fixed";
+      input.style.opacity = "0";
+      document.body.append(input);
+      try {
+        input.select();
+        if (!document.execCommand("copy")) throw new Error("浏览器不允许剪贴板操作");
+      } finally { input.remove(); }
+    }
+    toast.success("已复制");
+  } catch (error) {
+    toast.error(asError(error));
+  }
+}
+
+function ConnectionInfo({ status, config, save }: PanelProps) {
+  const base = `${location.origin}/v1`;
+  const [key, setKey] = useState(config.api_key ?? "");
+  const [saving, setSaving] = useState(false);
+  const [model, setModel] = useState("");
+  const selectedModel = status.model_ids.includes(model) ? model : status.model_ids[0];
+  const shell = (text: string) => "'" + text.replace(/'/g, "'\"'\"'") + "'";
+  const request = selectedModel ? [
+    `curl ${shell(base + "/chat/completions")}`,
+    "-H 'Content-Type: application/json'",
+    ...(config.api_key ? [`-H ${shell("Authorization: Bearer " + config.api_key)}`] : []),
+    `-d ${shell(JSON.stringify({model: selectedModel, messages: [{role: "user", content: "你好"}]}))}`,
+  ].join(" ") : "";
+
+  async function saveKey(event: FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    try {
+      await save({ api_key: key.trim() });
+      setKey(key.trim());
+      toast.success("API Key 已保存");
+    } catch (error) {
+      toast.error(asError(error));
+    } finally { setSaving(false); }
+  }
+
+  return <section className="space-y-3 rounded-xl border bg-card p-5">
+    <h2 className="font-semibold">API 接入</h2>
+    <p className="text-sm">已运行 {status.uptime_seconds} 秒 · 当前请求 {status.active_requests} · 共 {status.requests} 次</p>
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <span>Base URL</span><code>{base}</code>
+      <Button size="sm" variant="outline" onClick={() => void copyConnectionValue(base)}>复制地址</Button>
+    </div>
+    <p className="text-sm">协议 OpenAI Chat Completions</p>
+    <form className="flex flex-wrap items-end gap-2 text-sm" onSubmit={(event) => void saveKey(event)}>
+      <label>API Key（可选）<Input type="password" autoComplete="off" value={key} onChange={(event) => setKey(event.target.value)} /></label>
+      <Button size="sm" disabled={saving || key.trim() === (config.api_key ?? "")}>保存 Key</Button>
+      {config.api_key && <Button type="button" size="sm" variant="outline" onClick={() => void copyConnectionValue(config.api_key!)}>复制 Key</Button>}
+    </form>
+    {selectedModel && <>
+      <div className="flex items-center gap-2 text-sm">
+        <label htmlFor="connection-model">对外模型 ID</label>
+        <select id="connection-model" className="h-9 rounded-md border bg-background px-2" value={selectedModel} onChange={(event) => setModel(event.target.value)}>
+          {status.model_ids.map((id) => <option key={id}>{id}</option>)}
+        </select>
+        <Button size="sm" variant="outline" onClick={() => void copyConnectionValue(selectedModel)}>复制模型</Button>
+      </div>
+      <div className="flex flex-wrap items-start gap-2">
+        <pre className="min-w-48 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted p-2 text-xs">{config.api_key ? request.replace(shell("Authorization: Bearer " + config.api_key), "'Authorization: Bearer YOUR_KEY'") : request}</pre>
+        <Button size="sm" variant="outline" onClick={() => void copyConnectionValue(request)}>复制 curl</Button>
+      </div>
+    </>}
+  </section>;
+}
+
 function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
   const accounts = useAccountsStore((s) => s.accounts);
   const [draft, setDraft] = useState<Model>();
@@ -318,7 +395,7 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
   const [saving, setSaving] = useState(false);
   const [testModel, setTestModel] = useState("");
   const [testAccount, setTestAccount] = useState("");
-  const [catalogAccount, setCatalogAccount] = useState("");
+  const [catalogAccount, setCatalogAccount] = useState(accounts[0]?.id ?? "");
   const [discovered, setDiscovered] = useState<ModelCatalog>();
   const [selections, setSelections] = useState<Record<string, string>>({});
   const [discovering, setDiscovering] = useState(false);
@@ -328,17 +405,25 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
 
   async function persist(models: Model[]) {
     setSaving(true);
-    try { await save({ ...config, models }); setDraft(undefined); setSelections({}); }
+    try { await save({ models }); setDraft(undefined); setSelections({}); }
     catch (error) { toast.error(asError(error)); }
     finally { setSaving(false); }
   }
 
+  useEffect(() => {
+    if (!catalogAccount) return;
+    const controller = new AbortController();
+    void proxy<ModelCatalog>("discovery", { accountId: catalogAccount, cached_only: true }, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setDiscovered(data); })
+      .catch((error) => { if (!controller.signal.aborted) toast.error(asError(error)); });
+    return () => controller.abort();
+  }, [catalogAccount]);
+
   async function discover() {
     setDiscovering(true);
-    setDiscovered(undefined);
-    setSelections({});
     try {
-      setDiscovered(await proxy<ModelCatalog>("discovery", { accountId: catalogAccount }));
+      setDiscovered(await proxy<ModelCatalog>("discovery", { accountId: catalogAccount, refresh: true }));
+      setSelections({});
     } catch (error) { toast.error(asError(error)); }
     finally { setDiscovering(false); }
   }
@@ -384,14 +469,7 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
 
   return (
     <div className="space-y-6">
-      <section className="space-y-3 rounded-xl border bg-card p-5">
-        <h2 className="font-semibold">代理运行中</h2>
-        <p className="text-sm">已运行 {status.uptime_seconds} 秒 · 当前请求 {status.active_requests} · 共 {status.requests} 次 · 可用模型 {status.model_ids.length}</p>
-        <dl className="grid gap-2 text-sm">
-          <div><dt className="inline font-medium">Base URL </dt><dd className="inline"><code>{location.origin}/v1</code></dd></div>
-          <div><dt className="inline font-medium">API Key </dt><dd className="inline">{status.key_required ? "使用 WB_GATEWAY_KEY 的值" : "可留空"}</dd></div>
-        </dl>
-      </section>
+      <ConnectionInfo status={status} config={config} save={save} refreshStatus={refreshStatus} />
       <section className="space-y-3 rounded-xl border bg-card p-5">
         <div className="flex items-center justify-between">
           <h2 className="font-semibold">模型配置</h2>
@@ -406,11 +484,15 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
             <option value="">选择账号</option>
             {accounts.map((account) => <option key={account.id} value={account.id}>{displayName(account)} · {variantLabel(accountVariant(account))}</option>)}
           </select>
-          <Button variant="outline" disabled={!catalogAccount || discovering} onClick={() => void discover()}>{discovering ? "查询中…" : "发现模型"}</Button>
+          <Button variant="outline" disabled={!catalogAccount || discovering} onClick={() => void discover()}>{discovering ? "查询中…" : "刷新模型目录"}</Button>
           {discovered && <Button disabled={saving || !Object.keys(selections).length} onClick={addDiscovered}>添加所选模型</Button>}
         </div>
         {discovered && <div className="max-h-96 space-y-2 overflow-y-auto rounded-lg border p-3">
-          <p className="text-sm text-muted-foreground">{variantLabel(discovered.provider)} · {discovered.models.length} 个候选模型 · 调用权限以模型测试为准</p>
+          <p className="text-sm text-muted-foreground">{discovered.fetched_at
+            ? `${variantLabel(discovered.provider)} · ${discovered.models.length} 个候选模型 · 最近更新 ${date(discovered.fetched_at)}`
+            : "暂无模型目录，刷新后可批量添加。"}
+          </p>
+          {discovered.refresh_error && <p role="status" className="text-sm text-destructive">刷新失败，显示上次成功目录 · {discovered.refresh_error}</p>}
           {discovered.models.map((candidate) => {
             const configured = config.models.some((model) => model.provider === discovered.provider && model.upstream_model === candidate.id && model.account_ids.includes(catalogAccount));
             const test = status.account_status[catalogAccount]?.model_tests?.[candidate.id];

@@ -736,8 +736,15 @@ pub async fn run_checkin_cycle_for(
     }
     let mut summary = json!({"status": "ok", "accounts": []});
     let mut had_errors = false;
+    let mut pending = tokio::task::JoinSet::new();
     for acc in accounts {
-        let result = checkin_account(&acc).await;
+        pending.spawn(async move {
+            let result = checkin_account(&acc).await;
+            (acc, result)
+        });
+    }
+    while let Some(result) = pending.join_next().await {
+        let (acc, result) = result.expect("check-in task panicked");
         observe(&acc, &result);
         let outcome = result.get("result").and_then(Value::as_str);
         if outcome == Some("error") {
@@ -868,6 +875,14 @@ fn latest_today_result<'a>(logs: &'a [Value], account_id: &str, today: &str) -> 
 /// 返回 `{"status":"skipped","reason":"outside_checkin_window"}`），窗口外不发
 /// 任何签到请求。设置页 / 托盘 / 单账号手动入口传 `false`，保持立即签到语义。
 pub async fn run_checkin_all(variant: Option<WbVariant>, respect_window: bool) -> Value {
+    run_checkin_all_with(variant, respect_window, |_, _| {}).await
+}
+
+pub async fn run_checkin_all_with(
+    variant: Option<WbVariant>,
+    respect_window: bool,
+    observe: impl Fn(&Value, &Value),
+) -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&CHECKIN_RUNNING) else {
         return json!({"accounts": [], "status": "skipped", "reason": "already_running"});
     };
@@ -882,14 +897,19 @@ pub async fn run_checkin_all(variant: Option<WbVariant>, respect_window: bool) -
     if let Some(rows) = manual_window_skip_rows(&accounts, &cfg, respect_window, now_ms()) {
         return json!({"accounts": rows, "status": "skipped", "reason": "outside_checkin_window"});
     }
-    json!({"accounts": checkin_all_rows(accounts, &cfg).await})
+    json!({"accounts": checkin_all_rows(accounts, &cfg, observe).await})
 }
 
 /// 批量签到的逐账号结果行；被排除账号不 poll 操作，因此不会发起任何请求。
-async fn checkin_all_rows(accounts: Vec<Value>, cfg: &Value) -> Vec<Value> {
+async fn checkin_all_rows(
+    accounts: Vec<Value>,
+    cfg: &Value,
+    observe: impl Fn(&Value, &Value),
+) -> Vec<Value> {
     let mut results: Vec<Value> = Vec::new();
     for acc in accounts {
         let r = with_auto_checkin_preference(&acc, cfg, checkin_account(&acc)).await;
+        observe(&acc, &r);
         let mut row = json!({
             "accountId": acc.get("id").cloned().unwrap_or(Value::Null),
             "email": account_display_name(&acc),
@@ -964,7 +984,7 @@ mod tests {
             json!({"id": "c", "variant": "cn"}),
         ];
         let cfg = json!({"excluded_account_ids": ["a", "c", "unknown"]});
-        let rows = checkin_all_rows(accounts, &cfg).await;
+        let rows = checkin_all_rows(accounts, &cfg, |_, _| {}).await;
         assert_eq!(rows.len(), 2);
         for row in &rows {
             assert_eq!(row["result"], "skipped");
