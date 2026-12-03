@@ -218,20 +218,24 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
 ) {
     let mut running = HashSet::new();
     let mut pending = FuturesUnordered::new();
+    let mut catalog_attempts = HashMap::<String, (Value, tokio::time::Instant)>::new();
+    let mut interval = Duration::ZERO;
+    let mut next_tick = tokio::time::Instant::now();
     loop {
-        let (interval, discover_models) = {
-            let settings = proxy.settings.lock().unwrap();
-            (
-                Duration::from_secs(settings.credit_refresh_minutes * 60),
-                settings.discover_models,
-            )
-        };
+        let configured =
+            Duration::from_secs(proxy.settings.lock().unwrap().credit_refresh_minutes * 60);
+        let now = tokio::time::Instant::now();
+        if configured != interval || now >= next_tick {
+            interval = configured;
+            next_tick = now + interval;
+        }
         let accounts = proxy.accounts();
         let ids: HashSet<_> = accounts
             .iter()
             .filter_map(|entry| entry["id"].as_str())
             .collect();
         clean_removed(&proxy, &ids);
+        catalog_attempts.retain(|id, _| ids.contains(id.as_str()));
         let logins: HashMap<_, _> = accounts
             .iter()
             .filter_map(|entry| Some((entry["id"].as_str()?, &entry["loginId"])))
@@ -245,13 +249,18 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
             };
             for job in [Maintenance::Credit, Maintenance::Catalog] {
                 if job == Maintenance::Catalog
-                    && (!discover_models || discovery::snapshot(&proxy, account).is_some())
+                    && catalog_attempts.get(id).is_some_and(|(login, last)| {
+                        login == &account["loginId"] && last.elapsed() < interval
+                    })
                 {
                     continue;
                 }
                 let key = (id.to_owned(), job);
                 if !running.insert(key.clone()) {
                     continue;
+                }
+                if job == Maintenance::Catalog {
+                    catalog_attempts.insert(id.to_owned(), (account["loginId"].clone(), now));
                 }
                 let account = account.clone();
                 let proxy = &proxy;
@@ -262,14 +271,19 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
                             query_credit(proxy, &account, interval, fetch_credit).await;
                         }
                         Maintenance::Catalog => {
-                            let _ = discovery::discover(proxy, &account, false).await;
+                            let _ = discovery::discover(proxy, &account, true).await;
                         }
                     }
                     (key, account["loginId"].clone())
                 });
             }
         }
-        let next_refresh = tokio::time::sleep(interval);
+        let deadline = catalog_attempts
+            .values()
+            .map(|(_, last)| *last + interval)
+            .filter(|due| *due > now)
+            .fold(next_tick, std::cmp::min);
+        let next_refresh = tokio::time::sleep_until(deadline);
         tokio::pin!(next_refresh);
         loop {
             tokio::select! {

@@ -74,9 +74,11 @@ impl Fixture {
         } else {
             primary.clone()
         };
-        server
-            .upstreams
-            .extend([("first".into(), primary), ("second".into(), secondary)]);
+        server.upstreams.extend([
+            ("first".into(), primary),
+            ("second".into(), secondary.clone()),
+            ("overseas".into(), secondary),
+        ]);
         let proxy = Arc::new(server);
         let (base, task) = listen(routes(proxy.clone())).await;
         tasks.push(task);
@@ -94,13 +96,40 @@ impl Fixture {
     }
 
     async fn configure(&self, accounts: &[&str], disabled: &[&str]) {
-        let response = self.client.post(format!("{}/api/proxy/settings", self.base))
-            .json(&json!({
-                "models":[{"id":"alias","upstream_model":"mock-native","provider":"cn","enabled":true,"account_ids":accounts}],
-                "disabled_accounts":disabled,
-            }))
-            .send().await.unwrap();
+        let disabled: Vec<_> = ["first", "second", "overseas"]
+            .into_iter()
+            .filter(|id| !accounts.contains(id) || disabled.contains(id))
+            .collect();
+        self.settings(json!({
+            "model_aliases":{"alias":"mock-native"},
+            "account_order":accounts,
+            "disabled_accounts":disabled,
+        }))
+        .await;
+    }
+
+    async fn settings(&self, patch: Value) {
+        let response = self
+            .client
+            .post(format!("{}/api/proxy/settings", self.base))
+            .json(&patch)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn models(&self) -> Value {
+        let key = self.proxy.settings.lock().unwrap().api_key().to_owned();
+        self.client
+            .get(format!("{}/v1/models", self.base))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
 
     async fn chat(&self, body: Value) -> HttpResponse {
@@ -272,7 +301,7 @@ async fn chat_preserves_request_and_parallel_tool_calls_reasoning_usage() {
     assert_eq!(state.requests, 2);
     assert_eq!(state.recent[0].cached_tokens, Some(10));
     let saved: Settings = read_state(&fixture.proxy.directory.join("gateway.json")).unwrap();
-    assert_eq!(saved.models[0].id, "alias");
+    assert_eq!(saved.model_aliases["alias"], "mock-native");
 }
 
 #[tokio::test]
@@ -370,16 +399,12 @@ async fn selects_an_authorized_account_in_configured_order() {
         StatusCode::OK
     );
 
-    let invalid = fixture.client.post(format!("{}/api/proxy/settings", fixture.base))
-        .json(&json!({"models":[{"id":"alias","upstream_model":"mock-native","provider":"cn","enabled":true,"account_ids":["overseas"]}]}))
-        .send().await.unwrap();
-    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         fixture
             .chat(json!({"model":"unknown","messages":[]}))
             .await
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::OK
     );
 }
 
@@ -477,12 +502,141 @@ async fn long_context_is_not_rejected_or_truncated_locally() {
 }
 
 #[test]
-fn legacy_single_account_is_loaded_as_an_ordered_list() {
-    let model: Model = serde_json::from_value(json!({"id":"demo","upstream_model":"demo","provider":"cn","account_id":"one","enabled":true})).unwrap();
-    assert_eq!(model.account_ids, ["one"]);
+fn legacy_models_keep_aliases_and_the_first_occurrence_of_each_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gateway.json");
+    write_state(&path, &json!({
+        "models":[
+            {"id":"real-id","upstream_model":"real-id","account_ids":["second","first"]},
+            {"id":"old-alias","upstream_model":"real-id","account_id":"second"},
+            {"id":"alt-alias","upstream_model":"other-id","account_ids":["overseas","second"],"enabled":false}
+        ],
+        "disabled_accounts":["overseas"],
+        "api_key":"legacy-key",
+        "discover_models":false,
+    })).unwrap();
+    let server = Server::new(directory.path().into()).unwrap();
+    let settings = server.settings.lock().unwrap();
+    assert_eq!(settings.account_order, ["second", "first", "overseas"]);
+    assert_eq!(settings.model_aliases["old-alias"], "real-id");
+    assert_eq!(settings.model_aliases["alt-alias"], "other-id");
+    assert!(!settings.model_aliases.contains_key("real-id"));
+    assert!(settings.disabled_accounts.contains("overseas"));
+    assert_eq!(settings.api_key(), "legacy-key");
+    let saved: Value = read_state(&path).unwrap();
+    assert!(saved.get("models").is_none());
+    assert!(saved.get("discover_models").is_none());
+    let reloaded = Server::new(directory.path().into()).unwrap();
     assert_eq!(
-        serde_json::to_value(model).unwrap()["account_ids"],
-        json!(["one"])
+        reloaded.settings.lock().unwrap().account_order,
+        settings.account_order
+    );
+}
+
+#[test]
+fn fresh_install_has_a_fixed_openai_style_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = Server::new(directory.path().into()).unwrap();
+    let settings = server.settings.lock().unwrap();
+    let key = settings.api_key().strip_prefix("sk-").unwrap();
+    assert_eq!(key.len(), 48);
+    assert!(key.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    assert_eq!(settings.api_key(), DEFAULT_API_KEY);
+    assert!(settings.model_aliases.is_empty());
+}
+
+#[tokio::test]
+async fn upstream_decides_unlisted_model_ids_with_an_empty_directory() {
+    let upstream = Router::new().route("/v2/chat/completions", post(|Json(body): Json<Value>| async move {
+        match body["model"].as_str().unwrap() {
+            "fresh-upstream" => response_stream(chunks()),
+            "unknown-model" => (StatusCode::NOT_FOUND, Json(json!({"code":"model_not_found","message":"upstream did not find that model"}))).into_response(),
+            id => panic!("unexpected model {id}"),
+        }
+    }));
+    let fixture = Fixture::start(Some(upstream), None, "").await;
+    assert_eq!(fixture.models().await["data"], json!([]));
+    let request = |id| json!({"model":id,"messages":[{"role":"user","content":"hello"}]});
+    assert_eq!(fixture.chat(request("fresh-upstream")).await.status(), 200);
+    assert_eq!(fixture.models().await["data"][0]["id"], "fresh-upstream");
+    let response = fixture.chat(request("unknown-model")).await;
+    assert_eq!(response.status(), 404);
+    let error = response.json::<Value>().await.unwrap();
+    assert_eq!(error["error"]["upstream_code"], "model_not_found");
+    assert_eq!(
+        error["error"]["message"],
+        "upstream did not find that model"
+    );
+    assert_eq!(fixture.models().await["data"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn shared_model_prefers_verified_access_and_uses_global_order_for_ties() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let upstream = Router::new().route(
+        "/v2/chat/completions",
+        post({
+            let calls = calls.clone();
+            move |headers: HeaderMap| {
+                let calls = calls.clone();
+                async move {
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push(headers[header::AUTHORIZATION].to_str().unwrap().to_owned());
+                    response_stream(chunks())
+                }
+            }
+        }),
+    );
+    let fixture = Fixture::start(Some(upstream), None, "").await;
+    for id in ["overseas", "first"] {
+        let account = fixture.proxy.find_account(id).unwrap();
+        fixture.proxy.observe_account(&account, |entry| {
+            entry.catalog = Some(discovery::Catalog {
+                fetched_at: 123,
+                models: vec![json!({"id":"shared"})],
+            });
+            if id == "first" {
+                entry
+                    .tests
+                    .insert("shared".into(), ("verified".into(), 123));
+            }
+            true
+        });
+    }
+    assert_eq!(
+        fixture.models().await["data"],
+        json!([{"id":"shared","object":"model","owned_by":"workbuddy"}])
+    );
+    let request = json!({"model":"shared","messages":[{"role":"user","content":"hi"}]});
+    fixture
+        .settings(json!({"account_order":["overseas","first","second"]}))
+        .await;
+    assert_eq!(fixture.chat(request.clone()).await.status(), 200);
+    let overseas = fixture.proxy.find_account("overseas").unwrap();
+    fixture.proxy.observe_account(&overseas, |entry| {
+        entry
+            .tests
+            .insert("shared".into(), ("verified".into(), 123));
+        true
+    });
+    assert_eq!(fixture.chat(request.clone()).await.status(), 200);
+    assert_eq!(
+        fixture.proxy.metrics.lock().unwrap().recent[0].provider,
+        Some(WbVariant::Ai)
+    );
+    fixture
+        .settings(json!({"disabled_accounts":["overseas"]}))
+        .await;
+    assert_eq!(fixture.chat(request).await.status(), 200);
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        [
+            "Bearer first-test-token",
+            "Bearer ai-test-token",
+            "Bearer first-test-token"
+        ]
     );
 }
 

@@ -11,10 +11,10 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use wb_switch_core::modules::config;
+use wb_switch_core::modules::{account, config};
 
 use super::protocol::{self, Completion, Event};
-use super::{scheduler, ApiError, Model, Proxy, RequestLog};
+use super::{scheduler, ApiError, Proxy, RequestLog};
 
 pub async fn chat(
     State(proxy): State<Proxy>,
@@ -48,13 +48,16 @@ async fn run(
     } else {
         None
     };
-    let id = body["model"].as_str().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "A model ID is required",
-        )
-    })?;
+    let id = body["model"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "A model ID is required",
+            )
+        })?;
     if !body["messages"].is_array()
         || body
             .get("stream")
@@ -80,27 +83,27 @@ async fn run(
             )
         })?,
     };
-    let mut model = proxy
+    let upstream_model = proxy
         .settings
         .lock()
         .unwrap()
-        .models
-        .iter()
-        .find(|model| model.id == id && model.enabled)
+        .model_aliases
+        .get(id)
         .cloned()
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "model_not_found",
-                "The requested model is not configured or enabled",
-            )
-        })?;
-    if let Some(account) = test_account.as_ref().and_then(Value::as_str) {
-        model.account_ids.retain(|id| id == account);
-    }
-    let mut request = Request::new(proxy.clone(), &model);
+        .unwrap_or_else(|| id.to_owned());
+    let mut request = Request::new(proxy.clone(), id, &upstream_model);
+    body["model"] = json!(upstream_model);
     let request_id = request.log.id.parse().unwrap();
-    let mut response = match forward(&proxy, &model, &mut body, streaming, n, &mut request).await {
+    let mut response = match forward(
+        &proxy,
+        &mut body,
+        streaming,
+        n,
+        test_account.as_ref().and_then(Value::as_str),
+        &mut request,
+    )
+    .await
+    {
         Ok(Upstream::Json(mut value)) => {
             protocol::normalize_completion(&mut value);
             request.success().await;
@@ -196,19 +199,18 @@ async fn next_event(events: &mut Events) -> Result<Option<Event>, ApiError> {
 
 async fn forward(
     proxy: &Proxy,
-    model: &Model,
     body: &mut Value,
     streaming: bool,
     n: u64,
+    preferred: Option<&str>,
     request: &mut Request,
 ) -> Result<Upstream, ApiError> {
-    body["model"] = json!(model.upstream_model);
     body["stream"] = json!(true);
     if !streaming && body["stream_options"]["include_usage"].is_null() {
         body["stream_options"]["include_usage"] = json!(true);
     }
 
-    let response = scheduler::send(proxy, model, body, request).await?;
+    let response = scheduler::send(proxy, body, preferred, request).await?;
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
@@ -286,7 +288,7 @@ pub(super) struct Request {
 }
 
 impl Request {
-    fn new(proxy: Proxy, model: &Model) -> Self {
+    fn new(proxy: Proxy, model: &str, upstream_model: &str) -> Self {
         proxy.active.fetch_add(1, Ordering::Relaxed);
         Self {
             proxy,
@@ -296,9 +298,9 @@ impl Request {
             log: RequestLog {
                 at: config::now_ms(),
                 id: Uuid::new_v4().simple().to_string(),
-                model: model.id.clone(),
-                upstream_model: model.upstream_model.clone(),
-                provider: model.provider,
+                model: model.to_owned(),
+                upstream_model: upstream_model.to_owned(),
+                provider: None,
                 account_id: None,
                 status: 499,
                 input_tokens: None,
@@ -314,6 +316,7 @@ impl Request {
     pub(super) fn select(&mut self, account: &Value) {
         let id = account["id"].as_str().unwrap();
         self.login = account["loginId"].clone();
+        self.log.provider = Some(account::variant_of(account));
         self.account = json!({"id":id,"loginId":self.login,"variant":self.log.provider});
         let mut runtime = self.proxy.account_runtime.lock().unwrap();
         if let Some(previous) = self.log.account_id.replace(id.to_owned()) {

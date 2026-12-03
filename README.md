@@ -10,13 +10,13 @@ cd workbuddy_proxy
 docker compose up -d --build
 ```
 
-浏览器访问 `http://服务器IP:8080`。在「账号管理」登录 WorkBuddy，在「模型与请求」按账号发现候选模型、批量添加并设置对外别名，也可以手动填写真实模型 ID。按优先级添加拥有调用权限的账号。国内版自动签到默认开启，可在「自动化」中设置时间段或排除账号。API 接入参数和可选 Key 在 WebUI 管理。修改宿主机端口只需编辑 Compose 的端口映射。
+浏览器访问 `http://服务器IP:8080`，在「账号管理」登录 WorkBuddy。登录后就能在客户端填写上游模型 ID 调用。模型目录会自动刷新，账号启用状态和全局优先级可在「账号管理」修改。「模型与请求」可复制接入参数、测试调用和设置可选别名。国内版自动签到默认开启。修改宿主机端口只需编辑 Compose 的端口映射。
 
 | 配置 | 值 |
 | --- | --- |
 | Base URL | `http://服务器IP:8080/v1` |
-| API Key | 留空，或填写 WebUI 设置的固定 Key |
-| Model | 「模型与请求」中的对外模型 ID |
+| API Key | 新部署默认 `sk-WorkBuddyProxyLocalDefault1234567890WorkBuddyPro`，可在 WebUI 修改或清空 |
+| Model | 直接填写上游模型 ID，例如 `deepseek-v4.1-flash`，也可以填写已有别名 |
 
 WebUI 可由局域网直接访问。账号、模型配置、签到记录和最近请求保存在 Compose 数据卷，重启或重建容器后会重新读取。
 

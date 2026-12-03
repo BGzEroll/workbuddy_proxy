@@ -15,31 +15,23 @@ import type { AccountMeta, CreditExpiry, WbVariant } from "@/lib/types";
 import { AutoCheckinCard } from "@/pages/SettingsPage";
 import { useAccountsStore } from "@/stores/accounts";
 
-type Provider = WbVariant;
-type Model = {
-  id: string;
-  upstream_model: string;
-  provider: Provider;
-  account_ids: string[];
-  enabled: boolean;
-  source: string;
-  context_length?: number;
-  max_output_tokens?: number;
-  tools?: boolean;
-  reasoning?: boolean;
-  multimodal?: boolean;
-};
 type ProxySettings = {
-  models: Model[]; disabled_accounts: string[];
-  credit_refresh_minutes: number; log_limit: number; discover_models: boolean;
+  model_aliases: Record<string, string>;
+  account_order: string[];
+  disabled_accounts: string[];
+  credit_refresh_minutes: number; log_limit: number;
   api_key?: string | null; read_timeout_seconds?: number | null;
 };
-type Candidate = Pick<Model, "id" | "context_length" | "max_output_tokens" | "tools" | "reasoning" | "multimodal">
-  & { name?: string; description?: string };
-type ModelCatalog = { provider: Provider; models: Candidate[]; fetched_at: number | null; refresh_error?: string };
+type Candidate = {
+  id: string; name?: string; description?: string;
+  context_length?: number; max_output_tokens?: number;
+  tools?: boolean; reasoning?: boolean; multimodal?: boolean;
+};
+type Catalog = { models: Candidate[]; fetched_at: number };
+type CatalogResult = Catalog & { refresh_error?: string };
 type TestState = ["verified" | "denied", number];
 type RequestLog = {
-  at: number; id: string; model: string; upstream_model: string; provider: Provider;
+  at: number; id: string; model: string; upstream_model: string; provider?: WbVariant | null;
   account_id?: string;
   status: number; input_tokens?: number; output_tokens?: number; cached_tokens?: number;
   first_token_ms?: number; elapsed_ms: number; error?: string;
@@ -49,6 +41,7 @@ type AccountStatus = {
   credit_error?: [number, string]; checkin_error?: [number, string];
   last_error?: string; last_error_at?: number;
   model_tests?: Record<string, TestState>;
+  catalog_fetched_at?: number;
 };
 type ProxyStatus = {
   uptime_seconds: number; key_required: boolean; active_requests: number;
@@ -188,7 +181,10 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
   const [variant, setVariant] = useState<WbVariant>("cn");
   const [dialog, setDialog] = useState<"login" | "import" | "export">();
   const [info, setInfo] = useState<AccountMeta | null>(null);
-  const visible = accounts.filter((account) => accountVariant(account) === variant);
+  const [ordering, setOrdering] = useState(false);
+  const ranks = new Map(config.account_order.map((id, index) => [id, index]));
+  const ordered = [...accounts].sort((a, b) => (ranks.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (ranks.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+  const visible = ordered.filter((account) => accountVariant(account) === variant);
   const run = (work: Promise<unknown>) => void work.catch((error) => toast.error(asError(error)));
 
   async function refreshToken(account: AccountMeta) {
@@ -219,6 +215,15 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
     });
   }
 
+  async function moveAccount(index: number, direction: number) {
+    const order = ordered.map(({ id }) => id);
+    const target = index + direction;
+    [order[index], order[target]] = [order[target], order[index]];
+    setOrdering(true);
+    try { await save({ account_order: order }); }
+    finally { setOrdering(false); }
+  }
+
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap gap-2">
@@ -235,6 +240,7 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
         {visible.map((account) => {
           const observation = status.account_status[account.id];
           const accountStatus = observation?.state ?? "ready";
+          const index = ordered.indexOf(account);
           return <div key={account.id} className="space-y-1">
             <AccountCard account={account} credit={observation?.credit} creditLoading={loading[account.id]}
               creditUpdatedAt={observation?.credit?.updatedAt}
@@ -247,6 +253,13 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
               onDelete={() => {
                 if (window.confirm(`删除账号 ${displayName(account)}？`)) run(store.deleteAccount(account.id).then(refreshStatus));
               }} />
+            <div className="flex flex-wrap items-center gap-1 px-2 text-sm">
+              <span className="mr-auto">全局优先级 {index + 1}</span>
+              <Button size="sm" variant="ghost" disabled={ordering || index === 0}
+                aria-label={`上移 ${displayName(account)}`} onClick={() => run(moveAccount(index, -1))}>上移</Button>
+              <Button size="sm" variant="ghost" disabled={ordering || index === ordered.length - 1}
+                aria-label={`下移 ${displayName(account)}`} onClick={() => run(moveAccount(index, 1))}>下移</Button>
+            </div>
             <div className="flex items-center justify-between px-2 text-sm">
               <span>{statusNames[accountStatus] ?? accountStatus} · {observation?.active ?? 0} 个请求</span>
               <Button size="sm" variant="ghost" onClick={() => run(toggleAccount(account.id))}>
@@ -275,7 +288,6 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
 function MaintenanceSettings({ status, config, save }: PanelProps) {
   const [minutes, setMinutes] = useState(config.credit_refresh_minutes);
   const [limit, setLimit] = useState(config.log_limit);
-  const [discover, setDiscover] = useState(config.discover_models);
   const [timeout, setTimeoutSeconds] = useState(config.read_timeout_seconds ?? 900);
   const [saving, setSaving] = useState(false);
 
@@ -283,7 +295,7 @@ function MaintenanceSettings({ status, config, save }: PanelProps) {
     event.preventDefault();
     setSaving(true);
     try {
-      await save({ credit_refresh_minutes: minutes, log_limit: limit, discover_models: discover, read_timeout_seconds: timeout });
+      await save({ credit_refresh_minutes: minutes, log_limit: limit, read_timeout_seconds: timeout });
       toast.success("自动化设置已保存");
     } catch (error) {
       toast.error(asError(error));
@@ -295,10 +307,9 @@ function MaintenanceSettings({ status, config, save }: PanelProps) {
   return <section className="space-y-3 rounded-xl border bg-card p-5">
     <h2 className="font-semibold">后台维护</h2>
     <form className="flex flex-wrap items-end gap-3 text-sm" onSubmit={(event) => void submit(event)}>
-      <label>积分刷新间隔（分钟）<Input type="number" min={1} max={1440} required value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} /></label>
+      <label>积分和模型目录刷新间隔（分钟）<Input type="number" min={1} max={1440} required value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} /></label>
       <label>SSE 读取空闲超时（秒）<Input type="number" min={1} required value={timeout} onChange={(event) => setTimeoutSeconds(Number(event.target.value))} /></label>
       <label>请求日志保留条数<Input type="number" min={1} required value={limit} onChange={(event) => setLimit(Number(event.target.value))} /></label>
-      <label className="flex items-center gap-2 py-2"><input type="checkbox" checked={discover} onChange={(event) => setDiscover(event.target.checked)} />新登录时查模型目录</label>
       <Button disabled={saving}>保存设置</Button>
     </form>
     {status.accounts.length > 0 && <ul className="space-y-1 text-sm text-muted-foreground">
@@ -338,7 +349,7 @@ function ConnectionInfo({ status, config, save }: PanelProps) {
   const [key, setKey] = useState(config.api_key ?? "");
   const [saving, setSaving] = useState(false);
   const [model, setModel] = useState("");
-  const selectedModel = status.model_ids.includes(model) ? model : status.model_ids[0];
+  const selectedModel = model.trim() || status.model_ids[0];
   const shell = (text: string) => "'" + text.replace(/'/g, "'\"'\"'") + "'";
   const request = selectedModel ? [
     `curl ${shell(base + "/chat/completions")}`,
@@ -372,14 +383,14 @@ function ConnectionInfo({ status, config, save }: PanelProps) {
       <Button size="sm" disabled={saving || key.trim() === (config.api_key ?? "")}>保存 Key</Button>
       {config.api_key && <Button type="button" size="sm" variant="outline" onClick={() => void copyConnectionValue(config.api_key!)}>复制 Key</Button>}
     </form>
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <label htmlFor="connection-model">对外模型 ID</label>
+      <Input id="connection-model" className="max-w-72" placeholder={status.model_ids[0] ?? "填写模型 ID"}
+        list="known-model-ids" value={model} onChange={(event) => setModel(event.target.value)} />
+      <datalist id="known-model-ids">{status.model_ids.map((id) => <option key={id} value={id} />)}</datalist>
+      {selectedModel && <Button size="sm" variant="outline" onClick={() => void copyConnectionValue(selectedModel)}>复制模型</Button>}
+    </div>
     {selectedModel && <>
-      <div className="flex items-center gap-2 text-sm">
-        <label htmlFor="connection-model">对外模型 ID</label>
-        <select id="connection-model" className="h-9 rounded-md border bg-background px-2" value={selectedModel} onChange={(event) => setModel(event.target.value)}>
-          {status.model_ids.map((id) => <option key={id}>{id}</option>)}
-        </select>
-        <Button size="sm" variant="outline" onClick={() => void copyConnectionValue(selectedModel)}>复制模型</Button>
-      </div>
       <div className="flex flex-wrap items-start gap-2">
         <pre className="min-w-48 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted p-2 text-xs">{config.api_key ? request.replace(shell("Authorization: Bearer " + config.api_key), "'Authorization: Bearer YOUR_KEY'") : request}</pre>
         <Button size="sm" variant="outline" onClick={() => void copyConnectionValue(request)}>复制 curl</Button>
@@ -388,207 +399,172 @@ function ConnectionInfo({ status, config, save }: PanelProps) {
   </section>;
 }
 
+type ModelSource = { account: AccountMeta; catalogAt?: number; test?: TestState };
+type ListedModel = { provider: WbVariant; model: Candidate; sources: ModelSource[] };
+
+function modelRows(
+  accounts: AccountMeta[],
+  catalogs: Record<string, Catalog>,
+  states: Record<string, AccountStatus>,
+): ListedModel[] {
+  const models = new Map<string, ListedModel>();
+  for (const account of accounts) {
+    const provider = accountVariant(account);
+    const catalog = catalogs[account.id];
+    const tests = states[account.id]?.model_tests ?? {};
+    const catalogModels = new Map(catalog?.models.map((model) => [model.id, model]));
+    const candidates = new Map(catalogModels);
+    for (const id of Object.keys(tests)) {
+      if (!candidates.has(id)) candidates.set(id, { id });
+    }
+    for (const model of candidates.values()) {
+      const key = `${provider}:${model.id}`;
+      const catalogAt = catalogModels.has(model.id) ? catalog?.fetched_at : undefined;
+      const existing = models.get(key);
+      const source = { account, catalogAt, test: tests[model.id] };
+      if (existing) {
+        if (catalogAt && !existing.sources.some((entry) => entry.catalogAt)) existing.model = model;
+        existing.sources.push(source);
+      } else {
+        models.set(key, { provider, model, sources: [source] });
+      }
+    }
+  }
+  return [...models.values()].sort((a, b) => a.model.id.localeCompare(b.model.id));
+}
+
 function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
   const accounts = useAccountsStore((s) => s.accounts);
-  const [draft, setDraft] = useState<Model>();
-  const [index, setIndex] = useState<number>();
+  const [catalogs, setCatalogs] = useState<Record<string, Catalog>>({});
+  const [catalogAccount, setCatalogAccount] = useState("");
+  const selectedAccount = accounts.find(({ id }) => id === catalogAccount)?.id ?? accounts[0]?.id ?? "";
+  const [discovering, setDiscovering] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [alias, setAlias] = useState("");
+  const [target, setTarget] = useState("");
   const [saving, setSaving] = useState(false);
   const [testModel, setTestModel] = useState("");
   const [testAccount, setTestAccount] = useState("");
-  const [catalogAccount, setCatalogAccount] = useState(accounts[0]?.id ?? "");
-  const [discovered, setDiscovered] = useState<ModelCatalog>();
-  const [selections, setSelections] = useState<Record<string, string>>({});
-  const [discovering, setDiscovering] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [output, setOutput] = useState("");
   const [testing, setTesting] = useState(false);
-
-  async function persist(models: Model[]) {
-    setSaving(true);
-    try { await save({ models }); setDraft(undefined); setSelections({}); }
-    catch (error) { toast.error(asError(error)); }
-    finally { setSaving(false); }
-  }
+  const catalogRevision = accounts.map(({ id }) => `${id}:${status.account_status[id]?.catalog_fetched_at ?? ""}`).join("|");
 
   useEffect(() => {
-    if (!catalogAccount) return;
     const controller = new AbortController();
-    void proxy<ModelCatalog>("discovery", { accountId: catalogAccount, cached_only: true }, controller.signal)
-      .then((data) => { if (!controller.signal.aborted) setDiscovered(data); })
+    void proxy<Record<string, Catalog>>("discovery", undefined, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setCatalogs(data); })
       .catch((error) => { if (!controller.signal.aborted) toast.error(asError(error)); });
     return () => controller.abort();
-  }, [catalogAccount]);
+  }, [catalogRevision]);
 
   async function discover() {
     setDiscovering(true);
     try {
-      setDiscovered(await proxy<ModelCatalog>("discovery", { accountId: catalogAccount, refresh: true }));
-      setSelections({});
+      const result = await proxy<CatalogResult>("discovery", { accountId: selectedAccount, refresh: true });
+      setCatalogs((current) => ({ ...current, [selectedAccount]: result }));
+      if (result.refresh_error) toast.error(result.refresh_error);
+      await refreshStatus();
     } catch (error) { toast.error(asError(error)); }
     finally { setDiscovering(false); }
   }
 
-  function addDiscovered() {
-    if (!discovered) return;
-    const models = [...config.models];
-    for (const candidate of discovered.models) {
-      const alias = selections[candidate.id]?.trim();
-      if (alias === undefined) continue;
-      if (!alias) { toast.error("填写对外模型 ID"); return; }
-      const existing = models.findIndex((model) => model.id === alias);
-      if (existing !== -1) {
-        const model = models[existing];
-        if (model.provider !== discovered.provider || model.upstream_model !== candidate.id) {
-          toast.error(`模型 ID ${alias} 已被占用，请设置别名`);
-          return;
-        }
-        if (!model.account_ids.includes(catalogAccount)) {
-          models[existing] = { ...model, account_ids: [...model.account_ids, catalogAccount] };
-        }
-        continue;
-      }
-      const { id, context_length, max_output_tokens, tools, reasoning, multimodal } = candidate;
-      models.push({ id: alias, upstream_model: id, provider: discovered.provider, account_ids: [catalogAccount],
-        enabled: true, source: "WorkBuddy 模型目录", context_length, max_output_tokens, tools, reasoning, multimodal });
-    }
-    void persist(models);
+  async function saveAliases(model_aliases: Record<string, string>) {
+    setSaving(true);
+    try {
+      await save({ model_aliases });
+      setAlias("");
+      setTarget("");
+    } catch (error) { toast.error(asError(error)); }
+    finally { setSaving(false); }
   }
 
   async function test(event: FormEvent) {
     event.preventDefault();
+    if (!testModel.trim()) return;
     setOutput("");
     setTesting(true);
     try {
       const result = await proxy("test", {
-        model: testModel, account_id: testAccount || undefined, messages: [{ role: "user", content: prompt }],
+        model: testModel.trim(), account_id: testAccount || undefined, messages: [{ role: "user", content: prompt }],
       });
       setOutput(JSON.stringify(result, null, 2));
     } catch (error) { setOutput(asError(error)); }
     finally { setTesting(false); void refreshStatus().catch(() => {}); }
   }
 
+  const query = filter.trim().toLowerCase();
+  const rows = modelRows(accounts, catalogs, status.account_status)
+    .filter(({ model }) => `${model.id} ${model.name ?? ""}`.toLowerCase().includes(query));
+
   return (
     <div className="space-y-6">
       <ConnectionInfo status={status} config={config} save={save} refreshStatus={refreshStatus} />
       <section className="space-y-3 rounded-xl border bg-card p-5">
-        <div className="flex items-center justify-between">
-          <h2 className="font-semibold">模型配置</h2>
-          <Button variant="outline" onClick={() => {
-            setIndex(undefined);
-            setDraft({ id: "", upstream_model: "", provider: "cn", account_ids: [], enabled: true, source: "" });
-          }}>添加模型</Button>
-        </div>
+        <h2 className="font-semibold">模型列表</h2>
         <div className="flex flex-wrap gap-2">
-          <select aria-label="模型发现账号" className="rounded-md border bg-background px-2 text-sm" value={catalogAccount}
-            disabled={discovering} onChange={(event) => { setCatalogAccount(event.target.value); setDiscovered(undefined); setSelections({}); }}>
-            <option value="">选择账号</option>
+          <Input aria-label="筛选模型" className="max-w-72" placeholder="按 ID 或名称筛选" value={filter} onChange={(event) => setFilter(event.target.value)} />
+          <select aria-label="模型发现账号" className="rounded-md border bg-background px-2 text-sm" value={selectedAccount}
+            disabled={discovering} onChange={(event) => setCatalogAccount(event.target.value)}>
+            <option value="" disabled>选择账号</option>
             {accounts.map((account) => <option key={account.id} value={account.id}>{displayName(account)} · {variantLabel(accountVariant(account))}</option>)}
           </select>
-          <Button variant="outline" disabled={!catalogAccount || discovering} onClick={() => void discover()}>{discovering ? "查询中…" : "刷新模型目录"}</Button>
-          {discovered && <Button disabled={saving || !Object.keys(selections).length} onClick={addDiscovered}>添加所选模型</Button>}
+          <Button variant="outline" disabled={!selectedAccount || discovering} onClick={() => void discover()}>{discovering ? "查询中…" : "刷新模型目录"}</Button>
         </div>
-        {discovered && <div className="max-h-96 space-y-2 overflow-y-auto rounded-lg border p-3">
-          <p className="text-sm text-muted-foreground">{discovered.fetched_at
-            ? `${variantLabel(discovered.provider)} · ${discovered.models.length} 个候选模型 · 最近更新 ${date(discovered.fetched_at)}`
-            : "暂无模型目录，刷新后可批量添加。"}
-          </p>
-          {discovered.refresh_error && <p role="status" className="text-sm text-destructive">刷新失败，显示上次成功目录 · {discovered.refresh_error}</p>}
-          {discovered.models.map((candidate) => {
-            const configured = config.models.some((model) => model.provider === discovered.provider && model.upstream_model === candidate.id && model.account_ids.includes(catalogAccount));
-            const test = status.account_status[catalogAccount]?.model_tests?.[candidate.id];
-            const selected = Object.prototype.hasOwnProperty.call(selections, candidate.id);
-            const capabilities = [candidate.tools && "工具", candidate.reasoning && "推理", candidate.multimodal && "图片",
-              candidate.context_length && `输入 ${candidate.context_length}`, candidate.max_output_tokens && `输出 ${candidate.max_output_tokens}`].filter(Boolean);
-            return <div key={candidate.id} className="grid gap-1 border-t py-2 text-sm">
-              <label className="flex flex-wrap items-center gap-2">
-                <input type="checkbox" checked={selected} onChange={(event) => {
-                  const next = { ...selections };
-                  if (event.target.checked) next[candidate.id] = candidate.id;
-                  else delete next[candidate.id];
-                  setSelections(next);
-                }} />
-                <code>{candidate.id}</code>{candidate.name && candidate.name !== candidate.id && <span>{candidate.name}</span>}
-                <span className="text-muted-foreground">{configured ? "已配置 · " : ""}{verification(test)}</span>
-              </label>
-              {candidate.description && <p className="text-xs text-muted-foreground">{candidate.description}</p>}
-              {capabilities.length > 0 && <p className="text-xs text-muted-foreground">{capabilities.join(" · ")}</p>}
-              {selected && <Input aria-label={`${candidate.id} 的别名`} className="max-w-96" value={selections[candidate.id]}
-                onChange={(event) => setSelections({ ...selections, [candidate.id]: event.target.value })} />}
-            </div>;
-          })}
+        {rows.length === 0 && <p className="text-sm text-muted-foreground">{query ? "没有匹配的模型" : "暂无目录或验证记录。可直接在客户端输入上游模型 ID。"}</p>}
+        {rows.length > 0 && <div className="max-h-[32rem] overflow-auto">
+          <table className="w-full text-left text-sm">
+            <thead><tr>{["模型", "档位", "来源与账号", "能力", "最近目录更新", ""].map((label) => <th className="p-2" key={label}>{label}</th>)}</tr></thead>
+            <tbody>{rows.map(({ model, provider, sources }) => {
+              const capabilities = [model.tools && "工具", model.reasoning && "推理", model.multimodal && "图片",
+                model.context_length && `输入 ${model.context_length}`, model.max_output_tokens && `输出 ${model.max_output_tokens}`].filter(Boolean);
+              return <tr className="border-t align-top" key={`${provider}:${model.id}`}>
+                <td className="p-2 break-all"><code>{model.id}</code>
+                  {model.name && model.name !== model.id && <p className="text-muted-foreground">{model.name}</p>}
+                  {model.description && <p className="max-w-72 text-xs text-muted-foreground">{model.description}</p>}
+                </td>
+                <td className="whitespace-nowrap p-2">{variantLabel(provider)}</td>
+                <td className="space-y-1 p-2">{sources.map(({ account, catalogAt, test }) =>
+                  <p key={account.id} className="text-xs" title={test ? date(test[1]) : undefined}>
+                    {displayName(account)} · {catalogAt ? "上游目录" : "调用记录"} · {verification(test)}
+                  </p>)}</td>
+                <td className="p-2 text-xs">{capabilities.length ? capabilities.join(" · ") : "—"}</td>
+                <td className="whitespace-nowrap p-2 text-xs">{date(Math.max(0, ...sources.map(({ catalogAt }) => catalogAt ?? 0)))}</td>
+                <td className="p-2"><Button size="sm" variant="ghost" aria-label={`复制模型 ${model.id}`} onClick={() => void copyConnectionValue(model.id)}>复制</Button></td>
+              </tr>;
+            })}</tbody>
+          </table>
         </div>}
-        {config.models.map((model, item) => <div key={model.id} className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm">
-          <div className="min-w-0 break-all"><code>{model.id}</code> → <code>{model.upstream_model}</code> · {variantLabel(model.provider)} · {model.enabled ? "已启用" : "已禁用"}
-            <div className="mt-1 text-muted-foreground">{model.account_ids.map((id) => {
-              const account = accounts.find((a) => a.id === id);
-              const test = account && accountVariant(account) === model.provider ? status.account_status[id]?.model_tests?.[model.upstream_model] : undefined;
-              return <span key={id} title={test ? date(test[1]) : undefined} className="mr-3">{account ? displayName(account) : "已移除的账号"} · {verification(test)}</span>;
-            })}</div>
-          </div>
-          <div className="flex gap-1">
-            <Button variant="ghost" size="sm" onClick={() => { setIndex(item); setDraft(model); }}>编辑</Button>
-            <Button variant="ghost" size="sm" disabled={saving} onClick={() => void persist(config.models.filter((_, i) => i !== item))}>删除</Button>
-          </div>
-        </div>)}
-        {draft && <form className="grid gap-3 border-t pt-4 sm:grid-cols-2" onSubmit={(event) => {
+      </section>
+      <section className="space-y-3 rounded-xl border bg-card p-5">
+        <h2 className="font-semibold">模型别名</h2>
+        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
           event.preventDefault();
-          const edited = { ...draft, id: draft.id.trim(), upstream_model: draft.upstream_model.trim() || draft.id.trim() };
-          void persist(index === undefined ? [...config.models, edited] : config.models.map((model, i) => i === index ? edited : model));
+          if (!alias.trim() || !target.trim()) return;
+          void saveAliases({ ...config.model_aliases, [alias.trim()]: target.trim() });
         }}>
-          <label className="space-y-1 text-sm">对外模型 ID / 别名<Input required value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })} /></label>
-          <label className="space-y-1 text-sm">上游模型 ID<Input placeholder="默认与对外模型 ID 相同" value={draft.upstream_model} onChange={(event) => setDraft({ ...draft, upstream_model: event.target.value })} /></label>
-          <label className="space-y-1 text-sm">Provider
-            <select className="block h-9 w-full rounded-md border bg-background px-2" value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as Provider, account_ids: [] })}>
-              <option value="cn">国内版</option><option value="ai">国际版</option>
-            </select>
-          </label>
-          <fieldset className="space-y-2 sm:col-span-2">
-            <legend className="text-sm">授权账号（按尝试顺序）</legend>
-            <ol className="space-y-1">
-              {draft.account_ids.map((id, row) => {
-                const account = accounts.find((entry) => entry.id === id);
-                return <li key={id} className="flex flex-wrap items-center gap-2 text-sm">
-                  <span className="min-w-32">{account ? displayName(account) : "已移除的账号"}</span>
-                  <Button type="button" size="sm" variant="ghost" disabled={row === 0} onClick={() => {
-                    const next = [...draft.account_ids];
-                    [next[row - 1], next[row]] = [next[row], next[row - 1]];
-                    setDraft({ ...draft, account_ids: next });
-                  }}>上移</Button>
-                  <Button type="button" size="sm" variant="ghost" onClick={() =>
-                    setDraft({ ...draft, account_ids: draft.account_ids.filter((entry) => entry !== id) })
-                  }>移除</Button>
-                </li>;
-              })}
-            </ol>
-            <select aria-label="添加授权账号" className="block h-9 w-full rounded-md border bg-background px-2 text-sm" value="" onChange={(event) => {
-              if (event.target.value) setDraft({ ...draft, account_ids: [...draft.account_ids, event.target.value] });
-            }}>
-              <option value="">添加授权账号</option>
-              {accounts.filter((account) => accountVariant(account) === draft.provider && !draft.account_ids.includes(account.id))
-                .map((account) => <option key={account.id} value={account.id}>{displayName(account)}</option>)}
-            </select>
-          </fieldset>
-          <label className="space-y-1 text-sm">模型来源<Input value={draft.source} onChange={(event) => setDraft({ ...draft, source: event.target.value })} /></label>
-          <div className="flex items-center gap-2">
-            <label className="flex items-center gap-1.5 text-sm"><input type="checkbox" checked={draft.enabled} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />启用</label>
-            <Button disabled={saving || (draft.enabled && draft.account_ids.length === 0)}>保存</Button>
-            <Button type="button" variant="ghost" onClick={() => setDraft(undefined)}>取消</Button>
-          </div>
-        </form>}
+          <label className="text-sm">对外别名<Input required value={alias} onChange={(event) => setAlias(event.target.value)} /></label>
+          <label className="text-sm">上游模型 ID<Input required value={target} onChange={(event) => setTarget(event.target.value)} /></label>
+          <Button disabled={saving || !alias.trim() || !target.trim()}>保存别名</Button>
+        </form>
+        {Object.entries(config.model_aliases).map(([id, upstream]) => <div className="flex flex-wrap items-center gap-2 border-t pt-2 text-sm" key={id}>
+          <code>{id}</code><span>→</span><code>{upstream}</code>
+          <Button size="sm" variant="ghost" onClick={() => { setAlias(id); setTarget(upstream); }}>编辑</Button>
+          <Button size="sm" variant="ghost" disabled={saving} onClick={() => {
+            const next = { ...config.model_aliases };
+            delete next[id];
+            void saveAliases(next);
+          }}>删除</Button>
+        </div>)}
       </section>
       <section className="space-y-3 rounded-xl border bg-card p-5">
         <h2 className="font-semibold">模型调用测试</h2>
         <form className="flex flex-wrap gap-2" onSubmit={(event) => void test(event)}>
-          <select aria-label="测试模型" className="rounded-md border bg-background px-2 text-sm" required value={testModel} onChange={(event) => { setTestModel(event.target.value); setTestAccount(""); }}>
-            <option value="">选择模型</option>
-            {status.model_ids.map((id) => <option key={id}>{id}</option>)}
-          </select>
+          <Input aria-label="测试模型" className="max-w-64" required placeholder="输入模型 ID" list="known-model-ids" value={testModel} onChange={(event) => setTestModel(event.target.value)} />
           <select aria-label="指定测试账号" className="rounded-md border bg-background px-2 text-sm" value={testAccount} onChange={(event) => setTestAccount(event.target.value)}>
-            <option value="">按优先顺序</option>
-            {config.models.find((model) => model.id === testModel)?.account_ids.map((id) => {
-              const account = accounts.find((item) => item.id === id);
-              return account && !config.disabled_accounts.includes(id) ? <option value={id} key={id}>{displayName(account)}</option> : null;
-            })}
+            <option value="">自动选择账号</option>
+            {accounts.filter(({ id }) => !config.disabled_accounts.includes(id)).map((account) =>
+              <option value={account.id} key={account.id}>{displayName(account)} · {variantLabel(accountVariant(account))}</option>)}
           </select>
           <Input aria-label="测试消息" className="min-w-44 flex-1" required placeholder="输入一条消息" value={prompt} onChange={(event) => setPrompt(event.target.value)} />
           <Button disabled={testing}>{testing ? "请求中…" : "发送"}</Button>
@@ -602,7 +578,7 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
             <thead><tr>{["时间", "请求 ID", "模型 / 上游", "档位", "账号", "HTTP", "输入 / 输出 / 缓存", "首 Token / 总耗时", "错误"].map((label) => <th className="p-2" key={label}>{label}</th>)}</tr></thead>
             <tbody>{status.recent.map((log) => <tr className="border-t" key={log.id}>
               <td className="p-2">{new Date(log.at).toLocaleString()}</td><td title={log.id} className="p-2 font-mono">{log.id.slice(0, 8)}</td>
-              <td className="p-2">{log.model} / {log.upstream_model}</td><td className="p-2">{variantLabel(log.provider)}</td>
+              <td className="p-2">{log.model} / {log.upstream_model}</td><td className="p-2">{log.provider ? variantLabel(log.provider) : "—"}</td>
               <td className="p-2">{accounts.find((account) => account.id === log.account_id)?.nickname ?? log.account_id?.slice(0, 8) ?? "—"}</td>
               <td className="p-2">{log.status}</td><td className="p-2">{log.input_tokens ?? "—"} / {log.output_tokens ?? "—"} / {log.cached_tokens ?? "—"}</td>
               <td className="p-2">{log.first_token_ms ?? "—"} / {log.elapsed_ms} ms</td><td className="p-2">{log.error ?? "—"}</td>

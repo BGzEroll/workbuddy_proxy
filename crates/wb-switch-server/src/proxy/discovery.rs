@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,21 @@ pub(super) fn snapshot(proxy: &Proxy, account: &Value) -> Option<Catalog> {
         .filter(|observation| observation.login == account["loginId"])?
         .catalog
         .clone()
+}
+
+pub(super) async fn catalogs(State(proxy): State<Proxy>) -> Json<HashMap<String, Catalog>> {
+    Json(
+        proxy
+            .accounts()
+            .iter()
+            .filter_map(|account| {
+                Some((
+                    account["id"].as_str()?.to_owned(),
+                    snapshot(&proxy, account)?,
+                ))
+            })
+            .collect(),
+    )
 }
 
 pub(super) async fn models(

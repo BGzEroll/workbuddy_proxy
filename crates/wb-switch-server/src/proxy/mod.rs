@@ -6,7 +6,7 @@ mod scheduler;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::future::Future;
 use std::io;
@@ -24,55 +24,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use reqwest::Client;
-use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use wb_switch_core::modules::{account, checkin, config, refresh, variant::WbVariant};
 
-#[derive(Clone, Deserialize, Serialize)]
-struct Model {
-    id: String,
-    upstream_model: String,
-    provider: WbVariant,
-    #[serde(default, alias = "account_id", deserialize_with = "account_ids")]
-    account_ids: Vec<String>,
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    context_length: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_output_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tools: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    multimodal: Option<bool>,
-}
-
-fn account_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Accounts {
-        Ordered(Vec<String>),
-        Legacy(String),
-    }
-    Ok(match Accounts::deserialize(deserializer)? {
-        Accounts::Ordered(ids) => ids,
-        Accounts::Legacy(id) if id.is_empty() => Vec::new(),
-        Accounts::Legacy(id) => vec![id],
-    })
-}
+const DEFAULT_API_KEY: &str = "sk-WorkBuddyProxyLocalDefault1234567890WorkBuddyPro";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct Settings {
-    models: Vec<Model>,
+    model_aliases: BTreeMap<String, String>,
+    account_order: Vec<String>,
     disabled_accounts: HashSet<String>,
     credit_refresh_minutes: u64,
     log_limit: usize,
-    discover_models: bool,
     api_key: Option<String>,
     read_timeout_seconds: Option<u64>,
 }
@@ -80,12 +45,12 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            models: Vec::new(),
+            model_aliases: BTreeMap::new(),
+            account_order: Vec::new(),
             disabled_accounts: HashSet::new(),
             credit_refresh_minutes: 30,
             log_limit: 200,
-            discover_models: false,
-            api_key: None,
+            api_key: Some(DEFAULT_API_KEY.to_owned()),
             read_timeout_seconds: None,
         }
     }
@@ -94,6 +59,13 @@ impl Default for Settings {
 impl Settings {
     fn api_key(&self) -> &str {
         self.api_key.as_deref().unwrap_or_default()
+    }
+
+    fn account_priority(&self, id: &str) -> usize {
+        self.account_order
+            .iter()
+            .position(|item| item == id)
+            .unwrap_or(usize::MAX)
     }
 
     fn read_timeout(&self) -> u64 {
@@ -113,7 +85,7 @@ struct RequestLog {
     id: String,
     model: String,
     upstream_model: String,
-    provider: WbVariant,
+    provider: Option<WbVariant>,
     #[serde(default)]
     account_id: Option<String>,
     status: u16,
@@ -182,7 +154,7 @@ fn write_state(path: &Path, value: &impl Serialize) -> io::Result<()> {
 impl Server {
     fn new(directory: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&directory)?;
-        let settings: Settings = read_state(&directory.join("gateway.json"))?;
+        let settings = Self::migrate_settings(&directory)?;
         let mut metrics: Metrics = read_state(&directory.join("gateway-requests.json"))?;
         let trim_log = metrics.recent.len() > settings.log_limit;
         metrics.recent.truncate(settings.log_limit);
@@ -222,14 +194,49 @@ impl Server {
         self.client.lock().unwrap().clone()
     }
 
-    fn migrate_settings(directory: &Path) -> io::Result<()> {
+    fn migrate_settings(directory: &Path) -> io::Result<Settings> {
         let path = directory.join("gateway.json");
-        let mut settings: Settings = read_state(&path)?;
-        let mut changed = false;
-        // Older deployments supplied these two values through the environment.
-        if settings.api_key.is_none() {
+        let existed = path.try_exists()?;
+        let raw: Value = read_state(&path)?;
+        let mut settings: Settings = if existed {
+            serde_json::from_value(raw.clone())?
+        } else {
+            Settings::default()
+        };
+        let mut changed = raw.get("models").is_some() || raw.get("discover_models").is_some();
+        if let Some(models) = raw["models"].as_array() {
+            let mut seen: HashSet<_> = settings.account_order.iter().cloned().collect();
+            for model in models {
+                if let (Some(alias), Some(upstream)) =
+                    (model["id"].as_str(), model["upstream_model"].as_str())
+                {
+                    if alias != upstream && !alias.is_empty() && !upstream.is_empty() {
+                        settings
+                            .model_aliases
+                            .entry(alias.to_owned())
+                            .or_insert_with(|| upstream.to_owned());
+                    }
+                }
+                let ids = model.get("account_ids").or_else(|| model.get("account_id"));
+                let ids: Vec<_> = match ids {
+                    Some(Value::Array(ids)) => ids.iter().filter_map(Value::as_str).collect(),
+                    Some(Value::String(id)) => vec![id.as_str()],
+                    _ => Vec::new(),
+                };
+                for id in ids {
+                    if !id.is_empty() && seen.insert(id.to_owned()) {
+                        settings.account_order.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        // Preserve the effective key when upgrading. Fresh installs use the fixed default.
+        if raw["api_key"].is_null() {
             if let Ok(key) = env::var("WB_GATEWAY_KEY") {
                 settings.api_key = Some(key);
+                changed = true;
+            } else if existed {
+                settings.api_key = Some(String::new());
                 changed = true;
             }
         }
@@ -244,10 +251,9 @@ impl Server {
             }
         }
         if changed {
-            std::fs::create_dir_all(directory)?;
             write_state(&path, &settings)?;
         }
-        Ok(())
+        Ok(settings)
     }
 
     fn accounts(&self) -> Vec<Value> {
@@ -321,20 +327,45 @@ impl Server {
             self.observations_dirty.store(true, Ordering::Release);
         }
     }
+}
 
-    fn model_ids(&self, accounts: &[Value], settings: &Settings) -> Vec<String> {
-        settings
-            .models
-            .iter()
-            .filter(|model| {
-                model.enabled
-                    && scheduler::candidates(model, settings, accounts)
-                        .next()
-                        .is_some()
-            })
-            .map(|model| model.id.clone())
-            .collect()
+fn model_ids(
+    accounts: &[Value],
+    settings: &Settings,
+    observations: &HashMap<String, AccountObservation>,
+) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    ids.extend(settings.model_aliases.keys().cloned());
+    for account in accounts
+        .iter()
+        .filter(|account| scheduler::can_authenticate(account))
+    {
+        let Some(id) = account["id"].as_str() else {
+            continue;
+        };
+        let Some(entry) = observations
+            .get(id)
+            .filter(|entry| entry.login == account["loginId"])
+        else {
+            continue;
+        };
+        if let Some(catalog) = &entry.catalog {
+            ids.extend(
+                catalog
+                    .models
+                    .iter()
+                    .filter_map(|model| model["id"].as_str().map(str::to_owned)),
+            );
+        }
+        ids.extend(
+            entry
+                .tests
+                .iter()
+                .filter(|(_, (state, _))| state == "verified")
+                .map(|(model, _)| model.clone()),
+        );
     }
+    ids.into_iter().collect()
 }
 
 #[derive(Debug)]
@@ -490,7 +521,6 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = config::store_dir();
-    Server::migrate_settings(&directory)?;
     let proxy = Arc::new(Server::new(directory)?);
     let jobs = automation::spawn(proxy.clone());
     let (stop_writer, mut stop) = tokio::sync::oneshot::channel();
@@ -536,7 +566,10 @@ fn routes(proxy: Proxy) -> Router {
         .route("/api/proxy/status", get(status))
         .route("/api/proxy/settings", get(get_settings).post(save_settings))
         .route("/api/proxy/test", post(inference::test_model))
-        .route("/api/proxy/discovery", post(discovery::models))
+        .route(
+            "/api/proxy/discovery",
+            get(discovery::catalogs).post(discovery::models),
+        )
         .route("/api/credits", post(automation::refresh_credit))
         .route("/api/checkin", post(automation::manual_checkin))
         .route("/api/checkin/all", post(automation::manual_checkin_all))
@@ -575,7 +608,7 @@ async fn require_key(
 async fn models(State(proxy): State<Proxy>) -> Json<Value> {
     let accounts = proxy.accounts();
     let settings = proxy.settings.lock().unwrap();
-    let ids = proxy.model_ids(&accounts, &settings);
+    let ids = model_ids(&accounts, &settings, &proxy.observations.lock().unwrap());
     let data: Vec<_> = ids
         .iter()
         .map(|id| json!({"id": id, "object": "model", "owned_by": "workbuddy"}))
@@ -584,11 +617,14 @@ async fn models(State(proxy): State<Proxy>) -> Json<Value> {
 }
 
 async fn status(State(proxy): State<Proxy>) -> Json<Value> {
-    let accounts = proxy.accounts();
+    let mut accounts = proxy.accounts();
     let checkin_config = config::load_checkin_config();
     let checkin_logs = config::load_checkin_logs();
     let today = checkin::date_str(None);
     let settings = proxy.settings.lock().unwrap().clone();
+    accounts.sort_by_key(|account| {
+        settings.account_priority(account["id"].as_str().unwrap_or_default())
+    });
     let runtime = proxy.account_runtime.lock().unwrap().clone();
     let metrics = proxy.metrics.lock().unwrap().clone();
     let observations = proxy.observations.lock().unwrap();
@@ -640,6 +676,7 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
                     "credit_error": observation.and_then(|value| value.credit_error.as_ref()),
                     "checkin_error": observation.and_then(|value| value.checkin_error.as_ref()),
                     "model_tests": observation.map(|value| &value.tests),
+                    "catalog_fetched_at": observation.and_then(|value| value.catalog.as_ref()).map(|catalog| catalog.fetched_at),
                     "last_error": current_runtime.and_then(|entry| entry.last_error),
                     "last_error_at": current_runtime.and_then(|entry| entry.error_at),
                 }),
@@ -651,7 +688,7 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
         "uptime_seconds": proxy.started.elapsed().as_secs(),
         "key_required": !settings.api_key().is_empty(),
         "active_requests": proxy.active.load(Ordering::Relaxed),
-        "model_ids": proxy.model_ids(&accounts, &settings),
+        "model_ids": model_ids(&accounts, &settings, &observations),
         "accounts": metadata,
         "account_status": account_status,
         "checkin_excluded": checkin_config["excluded_account_ids"],
@@ -664,7 +701,7 @@ async fn get_settings(State(proxy): State<Proxy>) -> Json<Settings> {
     Json(proxy.settings.lock().unwrap().clone())
 }
 
-fn validate_settings(next: &Settings, accounts: &[Value]) -> Result<(), &'static str> {
+fn validate_settings(next: &Settings) -> Result<(), &'static str> {
     if next.credit_refresh_minutes == 0
         || next.credit_refresh_minutes > 1440
         || next.log_limit == 0
@@ -672,24 +709,12 @@ fn validate_settings(next: &Settings, accounts: &[Value]) -> Result<(), &'static
     {
         return Err("积分间隔需为 1–1440 分钟，日志数量和读取空闲秒数至少为 1");
     }
-    let mut ids = HashSet::new();
-    for model in &next.models {
-        let variant = model.provider;
-        let mut account_ids = HashSet::new();
-        if model.id.trim().is_empty()
-            || model.upstream_model.trim().is_empty()
-            || !ids.insert(&model.id)
-            || (model.enabled && model.account_ids.is_empty())
-            || model.account_ids.iter().any(|id| {
-                id.trim().is_empty()
-                    || !account_ids.insert(id)
-                    || accounts.iter().any(|acc| {
-                        acc["id"].as_str() == Some(id) && account::variant_of(acc) != variant
-                    })
-            })
-        {
-            return Err("填写唯一的模型 ID 和上游模型 ID。启用模型时至少选一个同档位授权账号。");
-        }
+    if next
+        .model_aliases
+        .iter()
+        .any(|(alias, upstream)| alias.trim().is_empty() || upstream.trim().is_empty())
+    {
+        return Err("对外别名和上游模型 ID 均不能为空");
     }
     Ok(())
 }
@@ -714,10 +739,12 @@ async fn save_settings(
         };
         let mut next: Settings = serde_json::from_value(Value::Object(merged))
             .map_err(|error| invalid(error.to_string()))?;
+        let mut seen = HashSet::new();
+        next.account_order
+            .retain(|id| !id.is_empty() && seen.insert(id.clone()));
         next.api_key.get_or_insert_with(String::new);
         next.read_timeout_seconds.get_or_insert(900);
-        validate_settings(&next, &proxy.accounts())
-            .map_err(|message| invalid(message.to_owned()))?;
+        validate_settings(&next).map_err(|message| invalid(message.to_owned()))?;
         let client = (current.read_timeout() != next.read_timeout())
             .then(|| Server::client_with_timeout(next.read_timeout()))
             .transpose()
@@ -735,8 +762,7 @@ async fn save_settings(
                 failed()
             })?;
         let mut current = proxy.settings.lock().unwrap();
-        let reschedule = current.credit_refresh_minutes != next.credit_refresh_minutes
-            || current.discover_models != next.discover_models;
+        let reschedule = current.credit_refresh_minutes != next.credit_refresh_minutes;
         let mut metrics = proxy.metrics.lock().unwrap();
         if metrics.recent.len() > next.log_limit {
             metrics.recent.truncate(next.log_limit);
