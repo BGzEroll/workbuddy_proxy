@@ -171,6 +171,50 @@ fn response_stream(chunks: Vec<Value>) -> Response {
 }
 
 #[tokio::test]
+async fn nonstream_completion_normalizes_only_empty_refusals() {
+    let upstream = Router::new().route(
+        "/v2/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body["messages"][0]["content"] == "native JSON" {
+                return Json(json!({
+                    "object":"chat.completion",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"你好，世界","refusal":""},"finish_reason":"stop"}],
+                })).into_response();
+            }
+            let refusal = if body["messages"][0]["content"] == "refused" { "无法回答" } else { "" };
+            response_stream(vec![json!({
+                "choices":[{"index":0,"delta":{"role":"assistant","content":"你好，世界","refusal":refusal},"finish_reason":"stop"}],
+            })])
+        }),
+    );
+    let fixture = Fixture::start(Some(upstream), None, "").await;
+    fixture.configure(&["first"], &[]).await;
+    for (input, expected) in [
+        ("native JSON", Value::Null),
+        ("aggregated SSE", Value::Null),
+        ("refused", json!("无法回答")),
+    ] {
+        let response = fixture
+            .chat(json!({
+                "model":"alias","messages":[{"role":"user","content":input}]
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let message = &body["choices"][0]["message"];
+        assert_eq!(message["content"], "你好，世界");
+        assert_eq!(message.get("refusal"), Some(&expected));
+    }
+
+    let response = fixture
+        .chat(json!({
+            "model":"alias","stream":true,"messages":[{"role":"user","content":"aggregated SSE"}]
+        }))
+        .await;
+    assert!(response.text().await.unwrap().contains(r#""refusal":"""#));
+}
+
+#[tokio::test]
 async fn chat_preserves_request_and_parallel_tool_calls_reasoning_usage() {
     let upstream = Router::new().route(
         "/v2/chat/completions",

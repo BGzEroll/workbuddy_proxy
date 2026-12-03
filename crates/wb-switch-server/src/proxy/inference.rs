@@ -101,7 +101,8 @@ async fn run(
     let mut request = Request::new(proxy.clone(), &model);
     let request_id = request.log.id.parse().unwrap();
     let mut response = match forward(&proxy, &model, &mut body, streaming, n, &mut request).await {
-        Ok(Upstream::Json(value)) => {
+        Ok(Upstream::Json(mut value)) => {
+            protocol::normalize_completion(&mut value);
             request.success().await;
             Json(value).into_response()
         }

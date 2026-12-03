@@ -32,7 +32,7 @@ curl http://服务器IP:8080/v1/chat/completions \
   -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-代理使用 WorkBuddy 的原生 Chat Completions 流，保留消息、工具定义、并行工具片段、Tool Call ID、推理字段和用量。非流式调用组装为普通 JSON。流在收到所请求 choice 的结束状态和 `[DONE]` 后完成。即使最后一个 choice 已结束，后续用量事件仍会转发。WorkBuddy 国内版实测 `n: 2` 只返回一个 choice，代理会报告数量不符。
+代理使用 WorkBuddy 的原生 Chat Completions 流，保留消息、工具定义、并行工具片段、Tool Call ID、推理字段和用量。非流式调用返回普通 JSON。上游用空字符串占位的 `message.refusal` 会规范为 `null`，避免把普通译文误判为拒绝。流在收到所请求 choice 的结束状态和 `[DONE]` 后完成。即使最后一个 choice 已结束，后续用量事件仍会转发。WorkBuddy 国内版实测 `n: 2` 只返回一个 choice，代理会报告数量不符。
 
 国内版 `deepseek-v4-flash` 已实测支持 `user`、`system`、助手历史、单工具、并行工具及工具结果回传，并分别接受 `none`、`low`、`medium`、`high`、`xhigh`、`max` 推理档位。实际推理内容和缓存用量以模型返回为准。加入 `developer` 消息时，上游返回 `11128` 渠道校验失败。代理保留原始消息角色及顺序，并转发上游错误码和请求 ID。
 

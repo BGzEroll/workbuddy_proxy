@@ -34,6 +34,19 @@ pub fn check_chunk(payload: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+pub fn normalize_completion(completion: &mut Value) {
+    if let Some(choices) = completion["choices"].as_array_mut() {
+        for choice in choices {
+            // WorkBuddy emits an empty refusal placeholder even for a successful reply.
+            if let Some(refusal) = choice["message"].get_mut("refusal") {
+                if refusal.as_str() == Some("") {
+                    *refusal = Value::Null;
+                }
+            }
+        }
+    }
+}
+
 pub fn invalid_stream() -> ApiError {
     ApiError::new(
         StatusCode::BAD_GATEWAY,
