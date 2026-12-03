@@ -171,24 +171,18 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let addr = listener.local_addr()?;
-    let app = if server_mode {
-        proxy::router()?
-    } else {
-        api::router()
-    };
-
     println!("workbuddy-switch v{}", update::APP_VERSION);
     println!("webui: http://{addr}");
     println!("按 Ctrl+C 停止服务。");
 
-    if !server_mode {
-        if !args.iter().any(|arg| arg == "--no-open") {
-            open_browser(&addr.to_string());
-        }
-        spawn_background_loops();
+    if server_mode {
+        return proxy::serve(listener, shutdown()).await;
     }
-
-    axum::serve(listener, app)
+    if !args.iter().any(|arg| arg == "--no-open") {
+        open_browser(&addr.to_string());
+    }
+    spawn_background_loops();
+    axum::serve(listener, api::router())
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())

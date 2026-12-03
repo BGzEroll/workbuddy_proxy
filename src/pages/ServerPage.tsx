@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { AccountCard } from "@/components/account-card";
 import { AccountInfoDialog } from "@/components/account-info-dialog";
@@ -29,7 +29,14 @@ type Model = {
   reasoning?: boolean;
   multimodal?: boolean;
 };
-type ProxySettings = { models: Model[]; disabled_accounts: string[] };
+type ProxySettings = {
+  models: Model[]; disabled_accounts: string[];
+  credit_refresh_minutes: number; log_limit: number; discover_models: boolean;
+};
+type Candidate = Pick<Model, "id" | "context_length" | "max_output_tokens" | "tools" | "reasoning" | "multimodal">
+  & { name?: string; description?: string };
+type ModelCatalog = { provider: Provider; models: Candidate[] };
+type TestState = ["verified" | "denied", number];
 type RequestLog = {
   at: number; id: string; model: string; upstream_model: string; provider: Provider;
   account_id?: string;
@@ -38,6 +45,9 @@ type RequestLog = {
 };
 type AccountStatus = {
   state: string; active: number; credit?: CreditExpiry; today_checked_in?: boolean;
+  credit_error?: [number, string]; checkin_error?: [number, string];
+  last_error?: string; last_error_at?: number;
+  model_tests?: Record<string, TestState>;
 };
 type ProxyStatus = {
   uptime_seconds: number; key_required: boolean; active_requests: number;
@@ -46,15 +56,27 @@ type ProxyStatus = {
   checkin_excluded: string[];
 };
 
+function date(value?: number | null) {
+  return value ? new Date(value).toLocaleString() : "—";
+}
+
+function verification(test?: TestState) {
+  if (!test) return "未验证";
+  return test[0] === "verified" ? "调用已验证" : "上游拒绝访问";
+}
+
 const statusNames: Record<string, string> = {
   ready: "正常", running: "推理中", needs_login: "需重新登录", refreshing: "正在刷新 Token",
   disabled: "已禁用推理", insufficient_quota: "余额不足", rate_limited: "上次请求限流",
-  upstream_error: "上次请求失败",
+  upstream_error: "上次请求失败", authentication_error: "上游认证失败",
 };
 
-async function proxy<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api/proxy/${path}`, body === undefined ? undefined : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+async function proxy<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(`/api/proxy/${path}`, {
+    signal,
+    ...(body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error?.message ?? data.error ?? `HTTP ${response.status}`);
@@ -67,11 +89,19 @@ export default function ServerPage() {
   const [error, setError] = useState("");
   const [page, setPage] = useState<"accounts" | "proxy" | "automation">("accounts");
 
-  const refreshStatus = useCallback(async () => {
-    const value = await proxy<ProxyStatus>("status");
-    setStatus(value);
-    useAccountsStore.setState({ accounts: value.accounts });
-    setError("");
+  const pending = useRef<{ promise: Promise<void>; controller: AbortController } | null>(null);
+  const refreshStatus = useCallback(() => {
+    if (pending.current) return pending.current.promise;
+    const controller = new AbortController();
+    const promise = proxy<ProxyStatus>("status", undefined, controller.signal).then((value) => {
+      setStatus(value);
+      useAccountsStore.setState({ accounts: value.accounts });
+      setError("");
+    }).finally(() => {
+      if (pending.current?.controller === controller) pending.current = null;
+    });
+    pending.current = { promise, controller };
+    return promise;
   }, []);
 
   useEffect(() => {
@@ -79,10 +109,29 @@ export default function ServerPage() {
   }, []);
 
   useEffect(() => {
-    const update = () => void refreshStatus().catch((cause) => setError(asError(cause)));
-    update();
-    const timer = window.setInterval(update, 5000);
-    return () => window.clearInterval(timer);
+    let disposed = false;
+    let polling = false;
+    let timer: number;
+    async function update() {
+      window.clearTimeout(timer);
+      if (polling) return;
+      polling = true;
+      try { await refreshStatus(); }
+      catch (cause) { if (!disposed) setError(asError(cause)); }
+      finally {
+        polling = false;
+        if (!disposed) timer = window.setTimeout(update, document.hidden ? 60_000 : 5000);
+      }
+    }
+    document.addEventListener("visibilitychange", update);
+    void update();
+    return () => {
+      disposed = true;
+      pending.current?.controller.abort();
+      pending.current = null;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
   }, [refreshStatus]);
 
   useEffect(() => {
@@ -114,7 +163,10 @@ export default function ServerPage() {
         {error && <p role="alert" className="mb-4 text-sm text-destructive">{error}</p>}
         {page === "accounts" && <ServerAccounts status={status} config={config} save={save} refreshStatus={refreshStatus} />}
         {page === "proxy" && <ModelPanel status={status} config={config} save={save} refreshStatus={refreshStatus} />}
-        {page === "automation" && <AutoCheckinCard serverMode />}
+        {page === "automation" && <div className="space-y-4">
+          <AutoCheckinCard serverMode />
+          <MaintenanceSettings status={status} config={config} save={save} refreshStatus={refreshStatus} />
+        </div>}
       </main>
     </div>
   );
@@ -197,22 +249,66 @@ function ServerAccounts({ status, config, save, refreshStatus }: PanelProps) {
                 if (window.confirm(`删除账号 ${displayName(account)}？`)) run(store.deleteAccount(account.id).then(refreshStatus));
               }} />
             <div className="flex items-center justify-between px-2 text-sm">
-              <span>{statusNames[accountStatus] ?? accountStatus}</span>
+              <span>{statusNames[accountStatus] ?? accountStatus} · {observation?.active ?? 0} 个请求</span>
               <Button size="sm" variant="ghost" onClick={() => run(toggleAccount(account.id))}>
                 {config.disabled_accounts.includes(account.id) ? "启用推理" : "禁用推理"}
               </Button>
+            </div>
+            <div className="space-y-1 px-2 text-xs text-muted-foreground">
+              <p>Token 到期 {date(account.expiresAt)} · 最近刷新 {date(account.refreshedAt)}</p>
+              {observation?.credit_error && <p role="status">积分查询失败 {date(observation.credit_error[0])} · {observation.credit_error[1]}</p>}
+              {observation?.checkin_error && <p role="status">签到查询失败 {date(observation.checkin_error[0])} · {observation.checkin_error[1]}</p>}
+              {observation?.last_error && <p>推理错误 {date(observation.last_error_at)} · {statusNames[observation.last_error] ?? observation.last_error}</p>}
             </div>
           </div>;
         })}
       </div>
       <OAuthLoginDialog open={dialog === "login"} onOpenChange={(open) => { if (!open) setDialog(undefined); }} variant={variant} />
       <ImportAccountsDialog open={dialog === "import"} onOpenChange={(open) => { if (!open) setDialog(undefined); }}
-        onImported={() => run(store.reconcileAccounts())} variant={variant} />
+        onImported={() => run(refreshStatus())} variant={variant} />
       <ExportAccountsDialog open={dialog === "export"} onOpenChange={(open) => { if (!open) setDialog(undefined); }} accounts={visible} />
       <AccountInfoDialog open={info !== null} onOpenChange={(open) => { if (!open) setInfo(null); }}
         account={info} onSaved={() => run(store.reconcileAccounts())} />
     </section>
   );
+}
+
+function MaintenanceSettings({ status, config, save }: PanelProps) {
+  const [minutes, setMinutes] = useState(config.credit_refresh_minutes);
+  const [limit, setLimit] = useState(config.log_limit);
+  const [discover, setDiscover] = useState(config.discover_models);
+  const [saving, setSaving] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    try {
+      await save({ ...config, credit_refresh_minutes: minutes, log_limit: limit, discover_models: discover });
+      toast.success("自动化设置已保存");
+    } catch (error) {
+      toast.error(asError(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <section className="space-y-3 rounded-xl border bg-card p-5">
+    <h2 className="font-semibold">后台维护</h2>
+    <form className="flex flex-wrap items-end gap-3 text-sm" onSubmit={(event) => void submit(event)}>
+      <label>积分刷新间隔（分钟）<Input type="number" min={1} max={1440} required value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} /></label>
+      <label>请求日志保留条数<Input type="number" min={1} required value={limit} onChange={(event) => setLimit(Number(event.target.value))} /></label>
+      <label className="flex items-center gap-2 py-2"><input type="checkbox" checked={discover} onChange={(event) => setDiscover(event.target.checked)} />新登录时查模型目录</label>
+      <Button disabled={saving}>保存设置</Button>
+    </form>
+    {status.accounts.length > 0 && <ul className="space-y-1 text-sm text-muted-foreground">
+      {status.accounts.map((account) => {
+        const view = status.account_status[account.id];
+        return <li key={account.id}>{displayName(account)} · Token {date(account.refreshedAt)} · 积分 {date(view?.credit?.updatedAt)}
+          {view?.credit_error && ` · 积分查询失败 ${date(view.credit_error[0])}`}
+          {view?.today_checked_in && " · 今日已签到"}</li>;
+      })}
+    </ul>}
+  </section>;
 }
 
 function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
@@ -221,15 +317,56 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
   const [index, setIndex] = useState<number>();
   const [saving, setSaving] = useState(false);
   const [testModel, setTestModel] = useState("");
+  const [testAccount, setTestAccount] = useState("");
+  const [catalogAccount, setCatalogAccount] = useState("");
+  const [discovered, setDiscovered] = useState<ModelCatalog>();
+  const [selections, setSelections] = useState<Record<string, string>>({});
+  const [discovering, setDiscovering] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [output, setOutput] = useState("");
   const [testing, setTesting] = useState(false);
 
   async function persist(models: Model[]) {
     setSaving(true);
-    try { await save({ ...config, models }); setDraft(undefined); }
+    try { await save({ ...config, models }); setDraft(undefined); setSelections({}); }
     catch (error) { toast.error(asError(error)); }
     finally { setSaving(false); }
+  }
+
+  async function discover() {
+    setDiscovering(true);
+    setDiscovered(undefined);
+    setSelections({});
+    try {
+      setDiscovered(await proxy<ModelCatalog>("discovery", { accountId: catalogAccount }));
+    } catch (error) { toast.error(asError(error)); }
+    finally { setDiscovering(false); }
+  }
+
+  function addDiscovered() {
+    if (!discovered) return;
+    const models = [...config.models];
+    for (const candidate of discovered.models) {
+      const alias = selections[candidate.id]?.trim();
+      if (alias === undefined) continue;
+      if (!alias) { toast.error("填写对外模型 ID"); return; }
+      const existing = models.findIndex((model) => model.id === alias);
+      if (existing !== -1) {
+        const model = models[existing];
+        if (model.provider !== discovered.provider || model.upstream_model !== candidate.id) {
+          toast.error(`模型 ID ${alias} 已被占用，请设置别名`);
+          return;
+        }
+        if (!model.account_ids.includes(catalogAccount)) {
+          models[existing] = { ...model, account_ids: [...model.account_ids, catalogAccount] };
+        }
+        continue;
+      }
+      const { id, context_length, max_output_tokens, tools, reasoning, multimodal } = candidate;
+      models.push({ id: alias, upstream_model: id, provider: discovered.provider, account_ids: [catalogAccount],
+        enabled: true, source: "WorkBuddy 模型目录", context_length, max_output_tokens, tools, reasoning, multimodal });
+    }
+    void persist(models);
   }
 
   async function test(event: FormEvent) {
@@ -237,11 +374,12 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
     setOutput("");
     setTesting(true);
     try {
-      const result = await proxy("test", { model: testModel, messages: [{ role: "user", content: prompt }] });
+      const result = await proxy("test", {
+        model: testModel, account_id: testAccount || undefined, messages: [{ role: "user", content: prompt }],
+      });
       setOutput(JSON.stringify(result, null, 2));
-      await refreshStatus();
     } catch (error) { setOutput(asError(error)); }
-    finally { setTesting(false); }
+    finally { setTesting(false); void refreshStatus().catch(() => {}); }
   }
 
   return (
@@ -262,8 +400,49 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
             setDraft({ id: "", upstream_model: "", provider: "cn", account_ids: [], enabled: true, source: "" });
           }}>添加模型</Button>
         </div>
+        <div className="flex flex-wrap gap-2">
+          <select aria-label="模型发现账号" className="rounded-md border bg-background px-2 text-sm" value={catalogAccount}
+            disabled={discovering} onChange={(event) => { setCatalogAccount(event.target.value); setDiscovered(undefined); setSelections({}); }}>
+            <option value="">选择账号</option>
+            {accounts.map((account) => <option key={account.id} value={account.id}>{displayName(account)} · {variantLabel(accountVariant(account))}</option>)}
+          </select>
+          <Button variant="outline" disabled={!catalogAccount || discovering} onClick={() => void discover()}>{discovering ? "查询中…" : "发现模型"}</Button>
+          {discovered && <Button disabled={saving || !Object.keys(selections).length} onClick={addDiscovered}>添加所选模型</Button>}
+        </div>
+        {discovered && <div className="max-h-96 space-y-2 overflow-y-auto rounded-lg border p-3">
+          <p className="text-sm text-muted-foreground">{variantLabel(discovered.provider)} · {discovered.models.length} 个候选模型 · 调用权限以模型测试为准</p>
+          {discovered.models.map((candidate) => {
+            const configured = config.models.some((model) => model.provider === discovered.provider && model.upstream_model === candidate.id && model.account_ids.includes(catalogAccount));
+            const test = status.account_status[catalogAccount]?.model_tests?.[candidate.id];
+            const selected = Object.prototype.hasOwnProperty.call(selections, candidate.id);
+            const capabilities = [candidate.tools && "工具", candidate.reasoning && "推理", candidate.multimodal && "图片",
+              candidate.context_length && `输入 ${candidate.context_length}`, candidate.max_output_tokens && `输出 ${candidate.max_output_tokens}`].filter(Boolean);
+            return <div key={candidate.id} className="grid gap-1 border-t py-2 text-sm">
+              <label className="flex flex-wrap items-center gap-2">
+                <input type="checkbox" checked={selected} onChange={(event) => {
+                  const next = { ...selections };
+                  if (event.target.checked) next[candidate.id] = candidate.id;
+                  else delete next[candidate.id];
+                  setSelections(next);
+                }} />
+                <code>{candidate.id}</code>{candidate.name && candidate.name !== candidate.id && <span>{candidate.name}</span>}
+                <span className="text-muted-foreground">{configured ? "已配置 · " : ""}{verification(test)}</span>
+              </label>
+              {candidate.description && <p className="text-xs text-muted-foreground">{candidate.description}</p>}
+              {capabilities.length > 0 && <p className="text-xs text-muted-foreground">{capabilities.join(" · ")}</p>}
+              {selected && <Input aria-label={`${candidate.id} 的别名`} className="max-w-96" value={selections[candidate.id]}
+                onChange={(event) => setSelections({ ...selections, [candidate.id]: event.target.value })} />}
+            </div>;
+          })}
+        </div>}
         {config.models.map((model, item) => <div key={model.id} className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm">
-          <div className="min-w-0 break-all"><code>{model.id}</code> → <code>{model.upstream_model}</code> · {variantLabel(model.provider)} · {model.enabled ? "已启用" : "已禁用"}</div>
+          <div className="min-w-0 break-all"><code>{model.id}</code> → <code>{model.upstream_model}</code> · {variantLabel(model.provider)} · {model.enabled ? "已启用" : "已禁用"}
+            <div className="mt-1 text-muted-foreground">{model.account_ids.map((id) => {
+              const account = accounts.find((a) => a.id === id);
+              const test = account && accountVariant(account) === model.provider ? status.account_status[id]?.model_tests?.[model.upstream_model] : undefined;
+              return <span key={id} title={test ? date(test[1]) : undefined} className="mr-3">{account ? displayName(account) : "已移除的账号"} · {verification(test)}</span>;
+            })}</div>
+          </div>
           <div className="flex gap-1">
             <Button variant="ghost" size="sm" onClick={() => { setIndex(item); setDraft(model); }}>编辑</Button>
             <Button variant="ghost" size="sm" disabled={saving} onClick={() => void persist(config.models.filter((_, i) => i !== item))}>删除</Button>
@@ -318,9 +497,16 @@ function ModelPanel({ status, config, save, refreshStatus }: PanelProps) {
       <section className="space-y-3 rounded-xl border bg-card p-5">
         <h2 className="font-semibold">模型调用测试</h2>
         <form className="flex flex-wrap gap-2" onSubmit={(event) => void test(event)}>
-          <select aria-label="测试模型" className="rounded-md border bg-background px-2 text-sm" required value={testModel} onChange={(event) => setTestModel(event.target.value)}>
+          <select aria-label="测试模型" className="rounded-md border bg-background px-2 text-sm" required value={testModel} onChange={(event) => { setTestModel(event.target.value); setTestAccount(""); }}>
             <option value="">选择模型</option>
             {status.model_ids.map((id) => <option key={id}>{id}</option>)}
+          </select>
+          <select aria-label="指定测试账号" className="rounded-md border bg-background px-2 text-sm" value={testAccount} onChange={(event) => setTestAccount(event.target.value)}>
+            <option value="">按优先顺序</option>
+            {config.models.find((model) => model.id === testModel)?.account_ids.map((id) => {
+              const account = accounts.find((item) => item.id === id);
+              return account && !config.disabled_accounts.includes(id) ? <option value={id} key={id}>{displayName(account)}</option> : null;
+            })}
           </select>
           <Input aria-label="测试消息" className="min-w-44 flex-1" required placeholder="输入一条消息" value={prompt} onChange={(event) => setPrompt(event.target.value)} />
           <Button disabled={testing}>{testing ? "请求中…" : "发送"}</Button>

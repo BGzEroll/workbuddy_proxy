@@ -31,6 +31,15 @@ async fn listen(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 
 impl Fixture {
     async fn start(first: Option<Router>, second: Option<Router>, key: &str) -> Self {
+        Self::with_read_timeout(first, second, key, Duration::from_secs(900)).await
+    }
+
+    async fn with_read_timeout(
+        first: Option<Router>,
+        second: Option<Router>,
+        key: &str,
+        read_timeout: Duration,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         write_state(
             &directory.path().join("accounts.json"),
@@ -42,6 +51,12 @@ impl Fixture {
         )
         .unwrap();
         let mut server = Server::new(directory.path().into(), key.into()).unwrap();
+        server.client = Client::builder()
+            .no_proxy()
+            .read_timeout(read_timeout)
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
         let mut tasks = Vec::new();
         let primary = if let Some(first) = first {
             let (base, task) = listen(first).await;
@@ -205,6 +220,7 @@ async fn chat_preserves_request_and_parallel_tool_calls_reasoning_usage() {
     })
     .await
     .unwrap();
+    fixture.proxy.flush().await;
     let state: Metrics =
         read_state(&fixture.proxy.directory.join("gateway-requests.json")).unwrap();
     assert_eq!(state.requests, 2);
@@ -447,4 +463,275 @@ async fn text_and_initial_application_errors() {
         .chat(json!({"model":"alias","stream":true,"messages":[{"role":"user","content":"quota"}]}))
         .await;
     assert_eq!(quota.status(), StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
+async fn stream_waits_for_all_choices_trailing_usage_and_done() {
+    let upstream = Router::new().route("/v2/chat/completions", post(|Json(body): Json<Value>| async move {
+        let first = json!({"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":"stop"}]});
+        let second = json!({"choices":[{"index":1,"delta":{"content":"second"},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"total_tokens":17}});
+        let tail = match body["messages"][0]["content"].as_str().unwrap() {
+            "early" => "data: [DONE]\n\n".to_owned(),
+            "eof" => format!("data: {second}\n\ndata: {usage}\n\n"),
+            "error" => format!("data: {second}\n\nevent: error\ndata: {{\"message\":\"busy\",\"code\":429}}\n\n"),
+            _ => format!("data: {second}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+        };
+        let events = async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>(format!("data: {first}\n\n"));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            yield Ok(tail);
+        };
+        ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(events)).into_response()
+    }));
+    let fixture = Fixture::start(Some(upstream), None, "").await;
+    fixture.configure(&["first"], &[]).await;
+    for case in ["complete", "early", "eof", "error"] {
+        for streaming in [false, true] {
+            let response = fixture.chat(json!({"model":"alias", "n":2, "stream":streaming, "messages":[{"role":"user","content":case}]})).await;
+            let code = response.status();
+            let output = response.text().await.unwrap();
+            if streaming {
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(
+                    output.contains("data: [DONE]"),
+                    case == "complete",
+                    "{output}"
+                );
+                if matches!(case, "complete" | "eof") {
+                    assert!(output.contains("\"total_tokens\":17"), "{output}");
+                }
+                if case != "complete" {
+                    assert!(output.contains("\"error\""), "{output}");
+                }
+            } else {
+                assert_eq!(
+                    code,
+                    match case {
+                        "complete" => StatusCode::OK,
+                        "error" => StatusCode::TOO_MANY_REQUESTS,
+                        _ => StatusCode::BAD_GATEWAY,
+                    }
+                );
+                if case == "complete" {
+                    let json: Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(json["usage"]["total_tokens"], 17);
+                    assert_eq!(json["choices"][1]["message"]["content"], "second");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn model_catalog_is_account_scoped_and_verification_requires_a_real_test() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let catalog = {
+        let count = count.clone();
+        move |headers: HeaderMap| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::Relaxed);
+                let id = match headers[header::AUTHORIZATION].to_str().unwrap() {
+                    "Bearer first-test-token" => "mock-native",
+                    "Bearer second-test-token" => "other-model",
+                    value => panic!("{value}"),
+                };
+                Json(
+                    json!({"code":0,"data":{"models":[{"id":id,"name":"Display name","descriptionZh":"模型","supportsToolCall":true,"supportsImages":false,"maxInputTokens":1000}]}}),
+                )
+            }
+        }
+    };
+    let upstream = Router::new()
+        .route("/console/enterprises/personal/models", get(catalog))
+        .route(
+            "/v2/chat/completions",
+            post(|headers: HeaderMap| async move {
+                if headers[header::AUTHORIZATION] == "Bearer second-test-token" {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"code":403,"message":"model access denied"})),
+                    )
+                        .into_response()
+                } else {
+                    response_stream(chunks())
+                }
+            }),
+        );
+    let fixture = Fixture::start(Some(upstream), None, "").await;
+    fixture.configure(&["first", "second"], &[]).await;
+    let list = |id: &'static str| {
+        let req = fixture
+            .client
+            .post(format!("{}/api/proxy/discovery", fixture.base))
+            .json(&json!({"accountId":id}));
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let (first, duplicate, second) = tokio::join!(list("first"), list("first"), list("second"));
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    assert_eq!(first, duplicate);
+    assert_eq!(first["models"][0]["id"], "mock-native");
+    assert_eq!(first["models"][0]["tools"], true);
+    assert_eq!(first["models"][0]["multimodal"], false);
+    assert_eq!(second["models"][0]["id"], "other-model");
+
+    assert_eq!(
+        fixture.chat(chat_body(false)).await.status(),
+        StatusCode::OK
+    );
+    assert!(fixture.proxy.observations.lock().unwrap().is_empty());
+    for (id, status, expected) in [
+        ("first", StatusCode::OK, "verified"),
+        ("second", StatusCode::FORBIDDEN, "denied"),
+    ] {
+        let mut body = chat_body(false);
+        body["account_id"] = json!(id);
+        let result = fixture
+            .client
+            .post(format!("{}/api/proxy/test", fixture.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+        assert_eq!(
+            fixture.proxy.observations.lock().unwrap()[id].tests["mock-native"].0,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_channel_rejection_preserves_code_and_request_id() {
+    let upstream = Router::new().route("/v2/chat/completions", post(|Json(body): Json<Value>| async move {
+        assert_eq!(body["messages"][0]["role"], "developer");
+        assert_eq!(body["reasoning_effort"], "max");
+        (StatusCode::BAD_REQUEST, Json(json!({"code":11128,"message":"Illegal API invocation from an unapproved channel","requestId":"example-upstream-id"})))
+    }));
+    let fixture = Fixture::start(Some(upstream), None, "").await;
+    fixture.configure(&["first", "second"], &[]).await;
+    let response = fixture.chat(json!({"model":"alias","messages":[{"role":"developer","content":"example"}],"reasoning_effort":"max"})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["upstream_code"], 11128);
+    assert_eq!(body["error"]["upstream_request_id"], "example-upstream-id");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("channel verification"));
+    assert_eq!(
+        fixture.proxy.metrics.lock().unwrap().recent[0]
+            .account_id
+            .as_deref(),
+        Some("first")
+    );
+}
+
+#[tokio::test]
+async fn persistence_batches_and_ignores_observations_from_old_logins() {
+    let fixture = Fixture::start(None, None, "").await;
+    fixture.configure(&["first"], &[]).await;
+    let account = fixture.proxy.find_account("first").unwrap();
+    let path = fixture.proxy.directory.join("gateway-requests.json");
+    let credits = json!({"ok":true,"updatedAt":100,"balance":42});
+    automation::record_credit(&fixture.proxy, &account, &credits, 100);
+    automation::record_credit(
+        &fixture.proxy,
+        &account,
+        &json!({"ok":false,"error":"offline"}),
+        101,
+    );
+    {
+        let observations = fixture.proxy.observations.lock().unwrap();
+        assert_eq!(observations["first"].credit.as_ref(), Some(&credits));
+        assert_eq!(
+            observations["first"].credit_error,
+            Some((101, "offline".into()))
+        );
+    }
+
+    assert_eq!(
+        fixture.chat(chat_body(true)).await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert!(!path.exists(), "request completion writes to memory only");
+    fixture.proxy.flush().await;
+    let saved: Metrics = read_state(&path).unwrap();
+    assert_eq!(saved.requests, 1);
+    assert_eq!(saved.recent[0].status, 502);
+    std::fs::remove_file(&path).unwrap();
+    fixture.proxy.flush().await;
+    assert!(!path.exists(), "clean state should not be rewritten");
+
+    let accounts = fixture.proxy.directory.join("accounts.json");
+    write_state(
+        &accounts,
+        &json!([{"id":"first","loginId":"reauthorized","access_token":"new"}]),
+    )
+    .unwrap();
+    let fresh = fixture.proxy.find_account("first").unwrap();
+    automation::record_credit(
+        &fixture.proxy,
+        &fresh,
+        &json!({"ok":true,"balance":77}),
+        102,
+    );
+    automation::record_credit(&fixture.proxy, &account, &credits, 103);
+    std::fs::remove_file(accounts).unwrap();
+    automation::record_credit(&fixture.proxy, &fresh, &credits, 104);
+    assert_eq!(
+        fixture.proxy.observations.lock().unwrap()["first"]
+            .credit
+            .as_ref()
+            .unwrap()["balance"],
+        77
+    );
+    assert!(fixture.proxy.accounts().is_empty());
+}
+
+#[tokio::test]
+async fn progressing_stream_can_outlast_read_timeout_and_idle_stream_fails() {
+    let upstream = Router::new().route(
+        "/v2/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let stalled = body["messages"][0]["content"] == "stalled";
+            let events = async_stream::stream! {
+                for item in 0..4 {
+                    if item == 1 && stalled {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    } else if item != 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    yield Ok::<_, std::convert::Infallible>(format!("data: {}\n\n",
+                        json!({"choices":[{"index":0,"delta":{"content":"x"}}]})));
+                }
+                let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                yield Ok(format!("data: {finish}\n\ndata: [DONE]\n\n"));
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(events),
+            )
+                .into_response()
+        }),
+    );
+    let fixture =
+        Fixture::with_read_timeout(Some(upstream), None, "", Duration::from_millis(250)).await;
+    fixture.configure(&["first"], &[]).await;
+    for case in ["steady", "stalled"] {
+        let response = fixture
+            .chat(json!({
+                "model":"alias","stream":true,"messages":[{"role":"user","content":case}]
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.text().await.unwrap();
+        assert_eq!(body.contains("[DONE]"), case == "steady", "{body}");
+        assert_eq!(
+            body.contains("upstream_timeout"),
+            case == "stalled",
+            "{body}"
+        );
+    }
 }

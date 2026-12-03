@@ -1,4 +1,5 @@
 mod automation;
+mod discovery;
 mod inference;
 mod protocol;
 mod scheduler;
@@ -7,10 +8,11 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -63,14 +65,29 @@ fn account_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>
     })
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct Settings {
     models: Vec<Model>,
     disabled_accounts: HashSet<String>,
+    credit_refresh_minutes: u64,
+    log_limit: usize,
+    discover_models: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            disabled_accounts: HashSet::new(),
+            credit_refresh_minutes: 30,
+            log_limit: 200,
+            discover_models: false,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Metrics {
     requests: u64,
     recent: Vec<RequestLog>,
@@ -94,14 +111,22 @@ struct RequestLog {
     error: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AccountRuntime {
     active: usize,
     last_error: Option<&'static str>,
+    error_at: Option<i64>,
+    login: Value,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct AccountObservation {
+    login: Value,
+    credit_error: Option<(i64, String)>,
+    checkin_error: Option<(i64, String)>,
+    checkin_at: Option<i64>,
+    tests: HashMap<String, (String, i64)>,
     credit: Option<Value>,
     checkin: Option<(String, bool)>,
 }
@@ -113,6 +138,12 @@ struct Server {
     client: Client,
     directory: PathBuf,
     settings: Mutex<Settings>,
+    settings_write: tokio::sync::Mutex<()>,
+    credit_schedule_changed: tokio::sync::Notify,
+    credit_pending: Mutex<HashMap<String, automation::CreditSlot>>,
+    catalogs: Mutex<HashMap<String, discovery::CatalogSlot>>,
+    metrics_dirty: AtomicBool,
+    observations_dirty: AtomicBool,
     metrics: Mutex<Metrics>,
     account_runtime: Mutex<HashMap<String, AccountRuntime>>,
     observations: Mutex<HashMap<String, AccountObservation>>,
@@ -138,10 +169,14 @@ impl Server {
     fn new(directory: PathBuf, key: String) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&directory)?;
         let settings = read_state(&directory.join("gateway.json"))?;
-        let metrics = read_state(&directory.join("gateway-requests.json"))?;
+        let settings: Settings = settings;
+        let mut metrics: Metrics = read_state(&directory.join("gateway-requests.json"))?;
+        let trim_log = metrics.recent.len() > settings.log_limit;
+        metrics.recent.truncate(settings.log_limit);
         let observations = read_state(&directory.join("account-observations.json"))?;
+        let read_timeout = env::var("WB_READ_TIMEOUT").map_or(Ok(900), |raw| raw.parse::<u64>())?;
         let client = Client::builder()
-            .read_timeout(Duration::from_secs(300))
+            .read_timeout(Duration::from_secs(read_timeout.max(1)))
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -152,6 +187,12 @@ impl Server {
             client,
             directory,
             settings: Mutex::new(settings),
+            settings_write: tokio::sync::Mutex::default(),
+            credit_schedule_changed: tokio::sync::Notify::default(),
+            credit_pending: Mutex::default(),
+            catalogs: Mutex::default(),
+            metrics_dirty: AtomicBool::new(trim_log),
+            observations_dirty: AtomicBool::new(false),
             metrics: Mutex::new(metrics),
             account_runtime: Mutex::default(),
             observations: Mutex::new(observations),
@@ -164,6 +205,66 @@ impl Server {
 
     fn accounts(&self) -> Vec<Value> {
         account::load_accounts_at(&account::accounts_file_in(&self.directory))
+    }
+
+    fn find_account(&self, id: &str) -> Option<Value> {
+        account::find_account_at(&account::accounts_file_in(&self.directory), id)
+    }
+
+    fn observe_account(&self, snapshot: &Value, apply: impl FnOnce(&mut AccountObservation)) {
+        account::with_login_at(
+            &account::accounts_file_in(&self.directory),
+            snapshot,
+            || {
+                let id = snapshot["id"].as_str().unwrap();
+                let mut observations = self.observations.lock().unwrap();
+                let entry = observations.entry(id.to_owned()).or_default();
+                if entry.login != snapshot["loginId"] {
+                    *entry = AccountObservation {
+                        login: snapshot["loginId"].clone(),
+                        ..Default::default()
+                    };
+                }
+                apply(entry);
+                self.observations_dirty.store(true, Ordering::Release);
+            },
+        );
+    }
+
+    async fn flush(&self) {
+        let metrics = self
+            .metrics_dirty
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.metrics.lock().unwrap().clone());
+        let observations = self
+            .observations_dirty
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.observations.lock().unwrap().clone());
+        if metrics.is_none() && observations.is_none() {
+            return;
+        }
+        let directory = self.directory.clone();
+        let (metrics_failed, observations_failed) = tokio::task::spawn_blocking(move || {
+            let metrics_failed = metrics.is_some_and(|state| {
+                write_state(&directory.join("gateway-requests.json"), &state)
+                    .inspect_err(|error| eprintln!("请求日志保存失败: {error}"))
+                    .is_err()
+            });
+            let observations_failed = observations.is_some_and(|state| {
+                write_state(&directory.join("account-observations.json"), &state)
+                    .inspect_err(|error| eprintln!("账号状态保存失败: {error}"))
+                    .is_err()
+            });
+            (metrics_failed, observations_failed)
+        })
+        .await
+        .expect("state writer panicked");
+        if metrics_failed {
+            self.metrics_dirty.store(true, Ordering::Release);
+        }
+        if observations_failed {
+            self.observations_dirty.store(true, Ordering::Release);
+        }
     }
 
     fn model_ids(&self, accounts: &[Value], settings: &Settings) -> Vec<String> {
@@ -185,17 +286,19 @@ impl Server {
 struct ApiError {
     status: StatusCode,
     kind: &'static str,
-    message: &'static str,
+    message: String,
+    upstream_request_id: Option<String>,
     upstream_code: Option<i64>,
-    retry_after: Option<HeaderValue>,
+    retry_after: Option<Box<HeaderValue>>,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, kind: &'static str, message: &'static str) -> Self {
+    fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             kind,
-            message,
+            message: message.into(),
+            upstream_request_id: None,
             upstream_code: None,
             retry_after: None,
         }
@@ -242,7 +345,20 @@ impl ApiError {
             }
             _ => ("upstream_error", "WorkBuddy failed to complete the request"),
         };
+        let message = if code == Some(11128) {
+            "WorkBuddy channel verification failed (11128). This request is restricted to an approved channel."
+        } else {
+            body["error"]["message"]
+                .as_str()
+                .or_else(|| body["message"].as_str())
+                .filter(|message| !message.is_empty())
+                .unwrap_or(message)
+        };
         let mut error = Self::new(status, kind, message);
+        error.upstream_request_id = body["requestId"]
+            .as_str()
+            .or_else(|| body["request_id"].as_str())
+            .map(str::to_owned);
         error.upstream_code = code;
         error
     }
@@ -269,6 +385,9 @@ impl ApiError {
         if let Some(code) = self.upstream_code {
             body["error"]["upstream_code"] = json!(code);
         }
+        if let Some(id) = &self.upstream_request_id {
+            body["error"]["upstream_request_id"] = json!(id);
+        }
         body
     }
 }
@@ -279,19 +398,49 @@ impl IntoResponse for ApiError {
         if let Some(retry_after) = self.retry_after {
             response
                 .headers_mut()
-                .insert(header::RETRY_AFTER, retry_after);
+                .insert(header::RETRY_AFTER, *retry_after);
         }
         response
     }
 }
 
-pub fn router() -> Result<Router, Box<dyn std::error::Error>> {
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
     let proxy = Arc::new(Server::new(
         config::store_dir(),
         env::var("WB_GATEWAY_KEY").unwrap_or_default(),
     )?);
-    automation::spawn(proxy.clone());
-    Ok(routes(proxy))
+    let jobs = automation::spawn(proxy.clone());
+    let (stop_writer, mut stop) = tokio::sync::oneshot::channel();
+    let storage = proxy.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => storage.flush().await,
+                _ = &mut stop => {
+                    storage.flush().await;
+                    break;
+                }
+            }
+        }
+    });
+    let result = axum::serve(listener, routes(proxy))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            for job in &jobs {
+                job.abort();
+            }
+            for job in jobs {
+                let _ = job.await;
+            }
+        })
+        .await;
+    let _ = stop_writer.send(());
+    writer.await?;
+    result?;
+    Ok(())
 }
 
 fn routes(proxy: Proxy) -> Router {
@@ -306,7 +455,8 @@ fn routes(proxy: Proxy) -> Router {
         .route("/server-mode", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/proxy/status", get(status))
         .route("/api/proxy/settings", get(get_settings).post(save_settings))
-        .route("/api/proxy/test", post(inference::chat))
+        .route("/api/proxy/test", post(inference::test_model))
+        .route("/api/proxy/discovery", post(discovery::models))
         .route("/api/credits", post(automation::refresh_credit))
         .route("/api/checkin", post(automation::manual_checkin))
         .with_state(proxy)
@@ -356,10 +506,10 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
     let checkin_config = config::load_checkin_config();
     let checkin_logs = config::load_checkin_logs();
     let today = checkin::date_str(None);
-    let settings = proxy.settings.lock().unwrap();
-    let runtime = proxy.account_runtime.lock().unwrap();
-    let metrics = proxy.metrics.lock().unwrap();
-    let observations = proxy.observations.lock().unwrap();
+    let settings = proxy.settings.lock().unwrap().clone();
+    let runtime = proxy.account_runtime.lock().unwrap().clone();
+    let metrics = proxy.metrics.lock().unwrap().clone();
+    let observations = proxy.observations.lock().unwrap().clone();
     let account_status: HashMap<_, _> = accounts
         .iter()
         .filter_map(|acc| {
@@ -374,12 +524,21 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
                 if entry.active > 0 {
                     "running"
                 } else {
-                    entry.last_error.unwrap_or("ready")
+                    if entry.login == acc["loginId"] {
+                        entry.last_error.unwrap_or("ready")
+                    } else {
+                        "ready"
+                    }
                 }
             } else {
                 "ready"
             };
-            let observation = observations.get(id);
+            let observation = observations
+                .get(id)
+                .filter(|entry| entry.login == acc["loginId"]);
+            let current_runtime = runtime
+                .get(id)
+                .filter(|entry| entry.login == acc["loginId"]);
             let checked_in = if checkin::checked_in_on(&checkin_logs, id, &today) {
                 Some(true)
             } else {
@@ -395,6 +554,11 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
                     "active": runtime.get(id).map_or(0, |entry| entry.active),
                     "credit": observation.and_then(|value| value.credit.as_ref()),
                     "today_checked_in": checked_in,
+                    "credit_error": observation.and_then(|value| value.credit_error.as_ref()),
+                    "checkin_error": observation.and_then(|value| value.checkin_error.as_ref()),
+                    "model_tests": observation.map(|value| &value.tests),
+                    "last_error": current_runtime.and_then(|entry| entry.last_error),
+                    "last_error_at": current_runtime.and_then(|entry| entry.error_at),
                 }),
             ))
         })
@@ -419,6 +583,14 @@ async fn get_settings(State(proxy): State<Proxy>) -> Json<Settings> {
 
 async fn save_settings(State(proxy): State<Proxy>, Json(next): Json<Settings>) -> Response {
     let accounts = proxy.accounts();
+    if next.credit_refresh_minutes == 0 || next.credit_refresh_minutes > 1440 || next.log_limit == 0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"积分间隔需为 1–1440 分钟，日志保留数量至少为 1"})),
+        )
+            .into_response();
+    }
     let mut ids = HashSet::new();
     for model in &next.models {
         let variant = model.provider;
@@ -444,14 +616,33 @@ async fn save_settings(State(proxy): State<Proxy>, Json(next): Json<Settings>) -
                 .into_response();
         }
     }
-    let mut current = proxy.settings.lock().unwrap();
-    if write_state(&proxy.directory.join("gateway.json"), &next).is_err() {
+    let save = tokio::spawn(async move {
+        let _writer = proxy.settings_write.lock().await;
+        let path = proxy.directory.join("gateway.json");
+        let saved = next.clone();
+        tokio::task::spawn_blocking(move || write_state(&path, &saved))
+            .await
+            .expect("settings writer panicked")?;
+        let mut current = proxy.settings.lock().unwrap();
+        let reschedule = current.credit_refresh_minutes != next.credit_refresh_minutes
+            || current.discover_models != next.discover_models;
+        let mut metrics = proxy.metrics.lock().unwrap();
+        if metrics.recent.len() > next.log_limit {
+            metrics.recent.truncate(next.log_limit);
+            proxy.metrics_dirty.store(true, Ordering::Release);
+        }
+        *current = next;
+        if reschedule {
+            proxy.credit_schedule_changed.notify_one();
+        }
+        Ok::<(), io::Error>(())
+    });
+    if !matches!(save.await, Ok(Ok(()))) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "保存代理配置失败"})),
         )
             .into_response();
     }
-    *current = next;
     Json(json!({"ok": true})).into_response()
 }

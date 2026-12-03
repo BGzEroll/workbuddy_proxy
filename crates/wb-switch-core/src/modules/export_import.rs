@@ -71,7 +71,7 @@ pub fn preview_accounts(text: &str) -> Result<Value, String> {
 enum MergeOutcome {
     /// 追加为新账号。
     Appended,
-    /// 覆盖同 uid 的本地账号（保留导入记录原样）。
+    /// 覆盖同档位同 uid 的本地账号，保留本地 ID。
     Overwritten,
     /// 缺少可导入凭据（缺失 / 空串 / 普通对象），跳过。
     Skipped,
@@ -79,7 +79,7 @@ enum MergeOutcome {
 
 /// 纯函数：把一条导入记录合并进账号列表。
 ///
-/// 按 uid 去重：同 uid 覆盖（保留导入记录原样）；uid 缺失或无法匹配则追加。
+/// 按档位和 uid 去重，保留已绑定模型和签到偏好使用的本地 ID。
 /// 凭据判定与采集口径一致（`account::secret_value`）：非空明文串或
 /// `$wbEncrypted` 加密信封均可入库，缺失 / 空串 / 普通对象跳过。
 fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome {
@@ -87,11 +87,12 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
         return MergeOutcome::Skipped;
     }
     if let Some(uid) = account::get_str(item, "uid").as_deref() {
-        if let Some(existing) = accounts
-            .iter_mut()
-            .find(|a| account::get_str(a, "uid").as_deref() == Some(uid))
-        {
+        if let Some(existing) = accounts.iter_mut().find(|a| {
+            account::variant_of(a) == account::variant_of(item)
+                && account::get_str(a, "uid").as_deref() == Some(uid)
+        }) {
             let mut replaced = item.clone();
+            replaced["loginId"] = json!(uuid::Uuid::new_v4());
             // 本地展示字段（备注 / 显示选择）：备份未携带时保留本地值；
             // 备份自带则以备份为准（导入即恢复用户当时的展示配置）。
             if let Some(obj) = replaced.as_object_mut() {
@@ -103,13 +104,10 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
                     }
                 }
             }
-            // 账号库不允许出现无 id 记录（删除按 id、列表 key、导出选择都依赖
-            // id）：优先保留本地 id；本地也是无 id 的历史脏数据时补一个。
-            if account::get_str(&replaced, "id").is_none() {
-                replaced["id"] = account::get_str(existing, "id")
-                    .map(Value::String)
-                    .unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string()));
-            }
+            replaced["id"] = account::get_str(existing, "id")
+                .or_else(|| account::get_str(&replaced, "id"))
+                .map(Value::String)
+                .unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string()));
             *existing = replaced;
             return MergeOutcome::Overwritten;
         }
@@ -117,6 +115,7 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
     // 追加同样必须带 id：缺 id 的记录在刷新回写时无法被按 id 覆盖，会被
     // 反复追加副本（issue #111）。
     let mut appended = item.clone();
+    appended["loginId"] = json!(uuid::Uuid::new_v4());
     if account::get_str(&appended, "id").is_none() {
         appended["id"] = Value::String(uuid::Uuid::new_v4().to_string());
     }
@@ -152,10 +151,14 @@ pub fn merge_import_records(
 
 /// 导入：读账号库 → 合并 → 写回，返回计数。
 pub fn import_accounts(text: &str, indexes: &[usize]) -> Result<ImportResult, String> {
-    account::edit_accounts(|accounts| {
+    let result = account::edit_accounts(|accounts| {
         merge_import_records(accounts, text, indexes).map_err(std::io::Error::other)
     })
-    .map_err(|error: std::io::Error| error.to_string())
+    .map_err(|error: std::io::Error| error.to_string())?;
+    if result.imported > 0 {
+        account::LOGIN_CHANGED.notify_one();
+    }
+    Ok(result)
 }
 
 /// 纯函数：从账号列表中挑出 id 命中的完整记录（含 token）。
@@ -285,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_overwrites_same_uid_preserving_imported_record() {
+    fn merge_overwrites_same_uid_preserving_local_id() {
         let mut accounts = vec![record("local", Some("u1"), "旧名称", None, true)];
         let text = r#"[{ "id": "imported", "uid": "u1", "nickname": "新名称", "access_token": "tok-new" }]"#;
         let result = merge_import_records(&mut accounts, text, &[0]).unwrap();
@@ -293,7 +296,7 @@ mod tests {
         assert_eq!(result.overwritten, 1);
         assert_eq!(result.skipped, 0);
         assert_eq!(accounts.len(), 1, "同 uid 应覆盖而不是新增");
-        assert_eq!(accounts[0]["id"], "imported", "覆盖保留导入记录原样");
+        assert_eq!(accounts[0]["id"], "local", "模型和签到设置使用本地 ID");
         assert_eq!(accounts[0]["nickname"], "新名称");
         assert_eq!(accounts[0]["access_token"], "tok-new");
     }
@@ -393,7 +396,8 @@ mod tests {
         assert_eq!(result.imported, 2);
         assert_eq!(result.overwritten, 1);
         assert_eq!(accounts.len(), 1, "文件内重复 uid 也不得产生重复账号");
-        assert_eq!(accounts[0]["id"], "f2");
+        assert_eq!(accounts[0]["id"], "f1");
+        assert_eq!(accounts[0]["access_token"], "t2");
     }
 
     /// 回归 issue #111：导入记录缺 id 时必须补一个，否则刷新回写会反复追加副本。

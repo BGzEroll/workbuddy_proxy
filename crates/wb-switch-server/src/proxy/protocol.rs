@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::http::StatusCode;
 use serde_json::{json, Map, Value};
@@ -66,12 +66,38 @@ fn append_field(target: &mut Map<String, Value>, key: &str, value: &Value) {
     }
 }
 
-pub fn has_finish(chunk: &Value) -> bool {
-    chunk["choices"].as_array().is_some_and(|choices| {
-        choices
-            .iter()
-            .any(|choice| !choice["finish_reason"].is_null())
-    })
+pub struct Finishes {
+    expected: u64,
+    indexes: HashSet<u64>,
+}
+
+impl Finishes {
+    pub fn new(expected: u64) -> Self {
+        Self {
+            expected,
+            indexes: HashSet::new(),
+        }
+    }
+
+    pub fn observe(&mut self, chunk: &Value) -> Result<(), ApiError> {
+        for choice in chunk["choices"].as_array().ok_or_else(invalid_stream)? {
+            let index = choice["index"]
+                .as_u64()
+                .filter(|index| *index < self.expected)
+                .ok_or_else(invalid_stream)?;
+            if choice["finish_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+            {
+                self.indexes.insert(index);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn complete(&self) -> bool {
+        self.indexes.len() as u64 == self.expected
+    }
 }
 
 pub fn has_token(chunk: &Value) -> bool {

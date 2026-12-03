@@ -23,10 +23,10 @@ aes = "0.8"
 cbc = "0.1"
 pbkdf2 = "0.12"
 sha1 = "0.10"
-aes-gcm = "0.10"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
+aes-gcm = "0.10"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # Linux 密钥环：直接按 Secret Service D-Bus 协议读 Safe Storage 密码，不依赖

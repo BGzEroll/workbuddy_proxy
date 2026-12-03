@@ -702,6 +702,13 @@ fn write_window_receipt(win: (u32, u32), account: &Value) {
 /// `{"status":"skipped","reason":"before_checkin_time","accounts":[]}`。
 /// 时间段未生效时，每轮处理全部允许自动签到的账号。
 pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
+    run_checkin_cycle_for(|_| true, |_, _| {}).await
+}
+
+pub async fn run_checkin_cycle_for(
+    eligible: impl Fn(&Value) -> bool,
+    observe: impl Fn(&Value, &Value),
+) -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&CHECKIN_RUNNING) else {
         return json!({"status": "skipped", "reason": "already_running"});
     };
@@ -709,7 +716,10 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     if cfg.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
         return json!({"status": "disabled"});
     }
-    let accounts = auto_checkin_accounts(load_accounts(), &cfg);
+    let accounts: Vec<_> = auto_checkin_accounts(load_accounts(), &cfg)
+        .into_iter()
+        .filter(eligible)
+        .collect();
     if accounts.is_empty() {
         return json!({"status": "no_accounts"});
     }
@@ -728,6 +738,7 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     let mut had_errors = false;
     for acc in accounts {
         let result = checkin_account(&acc).await;
+        observe(&acc, &result);
         let outcome = result.get("result").and_then(Value::as_str);
         if outcome == Some("error") {
             had_errors = true;

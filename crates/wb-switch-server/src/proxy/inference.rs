@@ -14,11 +14,26 @@ use uuid::Uuid;
 use wb_switch_core::modules::config;
 
 use super::protocol::{self, Completion, Event};
-use super::{scheduler, write_state, ApiError, Model, Proxy, RequestLog};
+use super::{scheduler, ApiError, Model, Proxy, RequestLog};
 
 pub async fn chat(
     State(proxy): State<Proxy>,
     body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    run(proxy, body, false).await
+}
+
+pub(super) async fn test_model(
+    State(proxy): State<Proxy>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    run(proxy, body, true).await
+}
+
+async fn run(
+    proxy: Proxy,
+    body: Result<Json<Value>, JsonRejection>,
+    verify: bool,
 ) -> Result<Response, ApiError> {
     let Json(mut body) = body.map_err(|error| {
         ApiError::new(
@@ -27,6 +42,12 @@ pub async fn chat(
             "Expected a JSON chat request",
         )
     })?;
+    let test_account = if verify {
+        body.as_object_mut()
+            .and_then(|body| body.remove("account_id"))
+    } else {
+        None
+    };
     let id = body["model"].as_str().ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -49,7 +70,17 @@ pub async fn chat(
         ));
     }
     let streaming = body["stream"].as_bool().unwrap_or(false);
-    let model = proxy
+    let n = match body.get("n") {
+        None | Some(Value::Null) => 1,
+        Some(n) => n.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "n must be a positive integer",
+            )
+        })?,
+    };
+    let mut model = proxy
         .settings
         .lock()
         .unwrap()
@@ -64,16 +95,19 @@ pub async fn chat(
                 "The requested model is not configured or enabled",
             )
         })?;
-    let mut request = Request::new(proxy.clone(), &model);
+    if let Some(account) = test_account.as_ref().and_then(Value::as_str) {
+        model.account_ids.retain(|id| id == account);
+    }
+    let mut request = Request::new(proxy.clone(), &model, verify);
     let request_id = request.log.id.parse().unwrap();
-    let mut response = match forward(&proxy, &model, &mut body, streaming, &mut request).await {
+    let mut response = match forward(&proxy, &model, &mut body, streaming, n, &mut request).await {
         Ok(Upstream::Json(value)) => {
             request.success();
             Json(value).into_response()
         }
         Ok(Upstream::Stream { first, mut events }) => {
             let stream = async_stream::stream! {
-                let mut finished = false;
+                let mut finishes = protocol::Finishes::new(n);
                 let mut pending = Some(first);
                 loop {
                     let item = match pending.take() {
@@ -83,10 +117,14 @@ pub async fn chat(
                     let event = match item {
                         Ok(Some(Event::Chunk(chunk))) => {
                             request.observe(&chunk);
-                            finished |= protocol::has_finish(&chunk);
+                            if let Err(error) = finishes.observe(&chunk) {
+                                request.fail(&error);
+                                yield Ok(Sse::default().data(error.json().to_string()));
+                                break;
+                            }
                             Sse::default().data(chunk.to_string())
                         }
-                        Ok(Some(Event::Done) | None) if finished => {
+                        Ok(Some(Event::Done)) if finishes.complete() => {
                             request.success();
                             yield Ok::<_, std::convert::Infallible>(Sse::default().data("[DONE]"));
                             break;
@@ -139,6 +177,10 @@ async fn next_event(events: &mut Events) -> Result<Option<Event>, ApiError> {
         EventStreamError::Transport(error) => ApiError::transport(error),
         _ => protocol::invalid_stream(),
     })?;
+    if event.event == "error" {
+        let payload = serde_json::from_str(&event.data).unwrap_or(Value::Null);
+        return Err(ApiError::upstream(None, &payload));
+    }
     protocol::decode(&event.data).map(Some)
 }
 
@@ -147,6 +189,7 @@ async fn forward(
     model: &Model,
     body: &mut Value,
     streaming: bool,
+    n: u64,
     request: &mut Request,
 ) -> Result<Upstream, ApiError> {
     body["model"] = json!(model.upstream_model);
@@ -169,7 +212,7 @@ async fn forward(
         }
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let mut error = ApiError::upstream(Some(status), &body);
-        error.retry_after = retry_after;
+        error.retry_after = retry_after.map(Box::new);
         return Err(error);
     }
     let is_sse = response
@@ -189,6 +232,11 @@ async fn forward(
         if streaming || body["object"] != "chat.completion" {
             return Err(protocol::invalid_stream());
         }
+        let mut finishes = protocol::Finishes::new(n);
+        finishes.observe(&body)?;
+        if !finishes.complete() {
+            return Err(protocol::invalid_stream());
+        }
         request.observe(&body);
         return Ok(Upstream::Json(body));
     }
@@ -201,27 +249,41 @@ async fn forward(
     }
 
     let mut completion = Completion::default();
+    let mut finishes = protocol::Finishes::new(n);
     request.observe(&first);
+    finishes.observe(&first)?;
     completion.push(first)?;
-    while let Some(Event::Chunk(chunk)) = next_event(&mut events).await? {
-        request.observe(&chunk);
-        completion.push(chunk)?;
+    loop {
+        match next_event(&mut events).await? {
+            Some(Event::Chunk(chunk)) => {
+                request.observe(&chunk);
+                finishes.observe(&chunk)?;
+                completion.push(chunk)?;
+            }
+            Some(Event::Done) if finishes.complete() => {
+                return Ok(Upstream::Json(completion.finish()?));
+            }
+            _ => return Err(protocol::invalid_stream()),
+        }
     }
-    Ok(Upstream::Json(completion.finish()?))
 }
 
 pub(super) struct Request {
     proxy: Proxy,
     started: Instant,
     log: RequestLog,
+    login: Value,
+    verify: bool,
 }
 
 impl Request {
-    fn new(proxy: Proxy, model: &Model) -> Self {
+    fn new(proxy: Proxy, model: &Model, verify: bool) -> Self {
         proxy.active.fetch_add(1, Ordering::Relaxed);
         Self {
             proxy,
             started: Instant::now(),
+            login: Value::Null,
+            verify,
             log: RequestLog {
                 at: config::now_ms(),
                 id: Uuid::new_v4().simple().to_string(),
@@ -240,12 +302,20 @@ impl Request {
         }
     }
 
-    pub(super) fn select(&mut self, id: &str) {
+    pub(super) fn select(&mut self, account: &Value) {
+        let id = account["id"].as_str().unwrap();
+        self.login = account["loginId"].clone();
         let mut runtime = self.proxy.account_runtime.lock().unwrap();
         if let Some(previous) = self.log.account_id.replace(id.to_owned()) {
             runtime.get_mut(&previous).unwrap().active -= 1;
         }
-        runtime.entry(id.to_owned()).or_default().active += 1;
+        let entry = runtime.entry(id.to_owned()).or_default();
+        entry.active += 1;
+        if entry.login != self.login {
+            entry.login = self.login.clone();
+            entry.last_error = None;
+            entry.error_at = None;
+        }
     }
 
     fn observe(&mut self, chunk: &Value) {
@@ -268,6 +338,24 @@ impl Request {
         self.log.status = 200;
         self.log.error = None;
         self.account_status(None);
+        self.save_verification("verified");
+    }
+
+    fn save_verification(&self, outcome: &str) {
+        if let Some(id) = self.log.account_id.as_ref().filter(|_| self.verify) {
+            if let Some(account) = self
+                .proxy
+                .find_account(id)
+                .filter(|entry| entry["loginId"] == self.login)
+            {
+                self.proxy.observe_account(&account, |entry| {
+                    entry.tests.insert(
+                        self.log.upstream_model.clone(),
+                        (outcome.to_owned(), config::now_ms()),
+                    );
+                });
+            }
+        }
     }
 
     fn fail(&mut self, error: &ApiError) {
@@ -276,8 +364,11 @@ impl Request {
             Some(code) => format!("{} ({code})", error.kind),
             None => error.kind.into(),
         });
+        if error.kind == "upstream_access_denied" {
+            self.save_verification("denied");
+        }
         let status = match error.kind {
-            "upstream_authentication_error" | "account_needs_login" => "needs_login",
+            "upstream_authentication_error" => "authentication_error",
             "insufficient_quota" => "insufficient_quota",
             "rate_limit_exceeded" => "rate_limited",
             "upstream_error"
@@ -292,13 +383,14 @@ impl Request {
 
     pub(super) fn account_status(&self, error: Option<&'static str>) {
         if let Some(id) = &self.log.account_id {
-            self.proxy
-                .account_runtime
-                .lock()
-                .unwrap()
+            let mut runtime = self.proxy.account_runtime.lock().unwrap();
+            if let Some(entry) = runtime
                 .get_mut(id)
-                .unwrap()
-                .last_error = error;
+                .filter(|entry| entry.login == self.login)
+            {
+                entry.last_error = error;
+                entry.error_at = error.map(|_| config::now_ms());
+            }
         }
     }
 }
@@ -316,19 +408,11 @@ impl Drop for Request {
                 .unwrap()
                 .active -= 1;
         }
+        let settings = self.proxy.settings.lock().unwrap();
         let mut metrics = self.proxy.metrics.lock().unwrap();
         metrics.requests += 1;
-        if metrics.recent.len() >= 100 {
-            metrics.recent.pop();
-        }
         metrics.recent.insert(0, self.log.clone());
-        if write_state(
-            &self.proxy.directory.join("gateway-requests.json"),
-            &*metrics,
-        )
-        .is_err()
-        {
-            eprintln!("Failed to persist proxy request log");
-        }
+        metrics.recent.truncate(settings.log_limit);
+        self.proxy.metrics_dirty.store(true, Ordering::Release);
     }
 }

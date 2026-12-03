@@ -249,26 +249,24 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "createdAt": now_ms(),
     });
 
+    let mut map = oauth_states().lock().unwrap();
+    let Some(info) = map.get_mut(login_id) else {
+        return json!({"done": true, "error": "登录请求不存在"});
+    };
+    if info.done {
+        return json!({"done": true, "result": info.result, "error": info.error});
+    }
+    info.done = true;
     let account = match account::save_collected_account(account) {
         Ok(saved) => saved,
         Err(error) => {
             let error = format!("保存账号失败: {error}");
-            let mut map = oauth_states().lock().unwrap();
-            if let Some(info) = map.get_mut(login_id) {
-                info.done = true;
-                info.error = Some(error.clone());
-            }
+            info.error = Some(error.clone());
             return json!({"done": true, "error": error});
         }
     };
-
     let result = account::account_meta(&account);
-    let mut map = oauth_states().lock().unwrap();
-    if let Some(info) = map.get_mut(login_id) {
-        info.done = true;
-        info.result = Some(result.clone());
-    }
-    drop(map);
+    info.result = Some(result.clone());
 
     json!({"done": true, "result": result})
 }

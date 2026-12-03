@@ -272,23 +272,10 @@ pub fn clear_codebuddy_ide_app_cache() {
 // 签到配置 / 日志（对照 server.py load/save_checkin_config / load/save/add_checkin_log）
 // ---------------------------------------------------------------------------
 
-/// 默认签到配置。旧时间窗口字段仅为配置文件兼容保留，调度不再读取。
-///
-/// `enabled` 默认关闭：全新安装需用户在设置页显式开启；已有用户在
-/// [`load_checkin_config`] 中沿用历史默认（开启），升级不改其状态。
-/// `checkin_start` / `checkin_end` 为空串 = 不限制签到时间段（与改动前行为一致）。
+/// 自动签到默认开启，空时间段表示全天。
 pub fn default_checkin_config() -> Value {
-    checkin_config_with_enabled(false)
-}
-
-/// 历史默认签到配置（`enabled: true`）：已有用户没有显式值时沿用。
-fn legacy_default_checkin_config() -> Value {
-    checkin_config_with_enabled(true)
-}
-
-fn checkin_config_with_enabled(enabled: bool) -> Value {
     json!({
-        "enabled": enabled,
+        "enabled": true,
         "excluded_account_ids": [],
         "checkin_start": "",
         "checkin_end": "",
@@ -365,31 +352,16 @@ fn merge_checkin_config(input: &Value) -> Value {
     merged
 }
 
-/// 读取签到配置（缺失/损坏时合并默认值）。
-///
-/// 配置只在用户显式保存时落盘，「无配置文件」无法区分新老安装：按使用痕迹（配置文件
-/// 或签到日志）判定已有用户，没有显式值时沿用历史默认（开启）；全新安装默认关闭。
+/// 读取签到配置，保留已保存的开关及排除项。
 pub fn load_checkin_config() -> Value {
-    load_checkin_config_at(&checkin_config_file(), &checkin_logs_file())
+    load_checkin_config_at(&checkin_config_file())
 }
 
-fn load_checkin_config_at(config_path: &Path, logs_path: &Path) -> Value {
-    let input = std::fs::read_to_string(config_path)
+fn load_checkin_config_at(path: &Path) -> Value {
+    std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    resolve_checkin_config(input.as_ref(), config_path.exists() || logs_path.exists())
-}
-
-fn resolve_checkin_config(input: Option<&Value>, existing_install: bool) -> Value {
-    let mut merged = if existing_install {
-        legacy_default_checkin_config()
-    } else {
-        default_checkin_config()
-    };
-    if let Some(input) = input {
-        apply_checkin_config(&mut merged, input);
-    }
-    merged
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map_or_else(default_checkin_config, |input| merge_checkin_config(&input))
 }
 
 /// 保存签到配置（只保留已知字段）。
@@ -1184,20 +1156,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_checkin_defaults_disabled_and_preserves_legacy_fields() {
+    fn auto_checkin_defaults_enabled_without_a_window() {
         let cfg = default_checkin_config();
-        assert_eq!(cfg.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(cfg["enabled"], true);
         assert_eq!(cfg["excluded_account_ids"], json!([]));
-        assert_eq!(cfg.get("start_hour").and_then(Value::as_i64), Some(6));
-        assert_eq!(cfg.get("end_hour").and_then(Value::as_i64), Some(12));
-
-        // 历史默认仍保留开启，供已有用户在读取路径上沿用。
-        let legacy = legacy_default_checkin_config();
-        assert_eq!(legacy.get("enabled").and_then(Value::as_bool), Some(true));
-        assert_eq!(
-            legacy.get("lazy_refresh_hours").and_then(Value::as_i64),
-            Some(24)
-        );
+        assert_eq!(cfg["checkin_start"], "");
+        assert_eq!(cfg["checkin_end"], "");
     }
 
     #[test]
@@ -1247,87 +1211,26 @@ mod tests {
     }
 
     #[test]
-    fn auto_checkin_exclusions_survive_usage_trace_defaults() {
-        let input = json!({"excluded_account_ids": ["account-a", "account-a", null]});
-        for existing_install in [false, true] {
-            let resolved = resolve_checkin_config(Some(&input), existing_install);
-            assert_eq!(resolved["enabled"], json!(existing_install));
-            assert_eq!(resolved["excluded_account_ids"], json!(["account-a"]));
-            // 保存已解析配置后，新老安装均保留开关状态和账号排除列表。
-            assert_eq!(merge_checkin_config(&resolved), resolved);
-        }
-    }
-
-    #[test]
-    fn checkin_default_follows_usage_trace() {
-        // 全新安装（无配置文件、无签到日志）：默认关闭。
-        let fresh = resolve_checkin_config(None, false);
-        assert_eq!(fresh.get("enabled").and_then(Value::as_bool), Some(false));
-
-        // 已有用户（签到日志即使用痕迹）：沿用历史默认开启，升级不改状态。
-        let existing = resolve_checkin_config(None, true);
-        assert_eq!(existing.get("enabled").and_then(Value::as_bool), Some(true));
-        // 痕迹只影响 enabled，其余字段仍与默认一致。
-        assert_eq!(
-            existing.get("lazy_refresh_hours").and_then(Value::as_i64),
-            Some(24)
-        );
-        assert_eq!(existing.get("checkin_start"), Some(&json!("")));
-
-        // 显式值优先于痕迹。
-        for existing_install in [false, true] {
-            let off = resolve_checkin_config(Some(&json!({"enabled": false})), existing_install);
-            assert_eq!(off.get("enabled").and_then(Value::as_bool), Some(false));
-            let on = resolve_checkin_config(Some(&json!({"enabled": true})), existing_install);
-            assert_eq!(on.get("enabled").and_then(Value::as_bool), Some(true));
-        }
-    }
-
-    #[test]
-    fn load_checkin_config_uses_usage_trace_files() {
-        let dir =
-            std::env::temp_dir().join(format!("wb-switch-checkin-config-{}", uuid::Uuid::new_v4()));
+    fn checkin_config_preserves_explicit_opt_out() {
+        let dir = std::env::temp_dir().join(format!("wb-switch-checkin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config_path = dir.join("auto_checkin_config.json");
-        let logs_path = dir.join("auto_checkin_logs.json");
+        let path = dir.join("auto_checkin_config.json");
+        assert_eq!(load_checkin_config_at(&path)["enabled"], true);
 
-        // 两者皆无 → 全新安装，默认关闭。
-        assert_eq!(
-            load_checkin_config_at(&config_path, &logs_path)
-                .get("enabled")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-
-        // 只有签到日志（使用痕迹）→ 已有用户，保持开启。
-        std::fs::write(&logs_path, "[]").unwrap();
-        assert_eq!(
-            load_checkin_config_at(&config_path, &logs_path)
-                .get("enabled")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-
-        // 显式保存的 false 覆盖痕迹。
-        std::fs::write(&config_path, "{\"enabled\": false}").unwrap();
-        assert_eq!(
-            load_checkin_config_at(&config_path, &logs_path)
-                .get("enabled")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-
-        // 配置文件损坏但存在 → 仍按已有用户处理（不因损坏而改状态）。
-        std::fs::remove_file(&logs_path).unwrap();
-        std::fs::write(&config_path, "not-json").unwrap();
-        assert_eq!(
-            load_checkin_config_at(&config_path, &logs_path)
-                .get("enabled")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let exclusions = json!(["account-a"]);
+        std::fs::write(&path, r#"{"excluded_account_ids":["account-a"]}"#).unwrap();
+        let legacy = load_checkin_config_at(&path);
+        assert_eq!(legacy["enabled"], true);
+        assert_eq!(legacy["excluded_account_ids"], exclusions);
+        std::fs::write(
+            &path,
+            r#"{"enabled":false,"excluded_account_ids":["account-a"]}"#,
+        )
+        .unwrap();
+        let saved = load_checkin_config_at(&path);
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["excluded_account_ids"], exclusions);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1425,7 +1328,7 @@ mod tests {
         );
 
         let corrupt = merge_checkin_config(&json!({"enabled": "no", "lazy_refresh_hours": null}));
-        assert_eq!(corrupt.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(corrupt.get("enabled").and_then(Value::as_bool), Some(true));
         assert_eq!(
             corrupt.get("lazy_refresh_hours").and_then(Value::as_i64),
             Some(24)

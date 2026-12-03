@@ -72,6 +72,28 @@ fn delete_account_from_path(path: &Path, account_id: &str) -> Result<(), String>
 
 static ACCOUNT_WRITES: Mutex<()> = Mutex::new(());
 
+/// Coalesces saved login, import and deletion events for headless maintenance.
+pub static LOGIN_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub fn find_account_at(path: &Path, id: &str) -> Option<Value> {
+    load_accounts_at(path)
+        .into_iter()
+        .find(|entry| entry["id"].as_str() == Some(id))
+}
+
+pub fn with_login_at(path: &Path, snapshot: &Value, apply: impl FnOnce()) {
+    let _guard = ACCOUNT_WRITES.lock().unwrap();
+    if let Some(current) = snapshot["id"]
+        .as_str()
+        .and_then(|id| find_account_at(path, id))
+    {
+        if current["loginId"] == snapshot["loginId"] && variant_of(&current) == variant_of(snapshot)
+        {
+            apply();
+        }
+    }
+}
+
 pub(super) fn edit_accounts<T>(
     edit: impl FnOnce(&mut Vec<Value>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
@@ -337,8 +359,11 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
 }
 
 /// 使用统一身份规则保存采集到的账号。
-pub fn save_collected_account(collected: Value) -> std::io::Result<Value> {
-    edit_accounts(|accounts| Ok(upsert_collected_account(accounts, collected)))
+pub fn save_collected_account(mut collected: Value) -> std::io::Result<Value> {
+    collected["loginId"] = json!(uuid::Uuid::new_v4());
+    let saved = edit_accounts(|accounts| Ok(upsert_collected_account(accounts, collected)))?;
+    LOGIN_CHANGED.notify_one();
+    Ok(saved)
 }
 
 /// 按 id 覆盖；id 缺失或未命中时按 uid 回退覆盖，仍未命中则补 id 追加。
@@ -388,9 +413,15 @@ pub(super) fn save_refresh(
 }
 
 pub(super) fn same_credentials(previous: &Value, current: &Value) -> bool {
-    ["access_token", "refresh_token", "refreshedAt", "createdAt"]
-        .iter()
-        .all(|key| previous.get(key) == current.get(key))
+    [
+        "access_token",
+        "refresh_token",
+        "refreshedAt",
+        "createdAt",
+        "loginId",
+    ]
+    .iter()
+    .all(|key| previous.get(key) == current.get(key))
 }
 
 /// 备注长度上限（字符数），与前端输入框 maxLength 保持一致。
@@ -569,7 +600,9 @@ pub fn build_auth_headers(account: &Value) -> HashMap<String, String> {
 /// 删除账号（按 id）。
 pub fn delete_account(account_id: &str) -> Result<(), String> {
     let _guard = ACCOUNT_WRITES.lock().unwrap();
-    delete_account_from_path(&accounts_file(), account_id)
+    delete_account_from_path(&accounts_file(), account_id)?;
+    LOGIN_CHANGED.notify_one();
+    Ok(())
 }
 
 /// 导入本机当前账号（从该档位的登录态文件读取）。

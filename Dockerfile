@@ -1,7 +1,7 @@
 FROM node:24-bookworm-slim AS web
 WORKDIR /source
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci
 COPY index.html tsconfig*.json vite.config.ts ./
 COPY scripts scripts
 COPY public public
@@ -18,7 +18,9 @@ COPY vendor-patched vendor-patched
 COPY scripts/codebuddy-cli-helper.cjs scripts/codebuddy-cli-helper.cjs
 COPY --from=web /source/dist dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --locked --release -p wb-switch-server --bin wb-switch \
+    --mount=type=cache,target=/source/target \
+    find crates dist scripts vendor vendor-patched -type f -exec touch {} + \
+    && cargo build --locked --release -p wb-switch-server --bin wb-switch \
     && install -s target/release/wb-switch /usr/local/bin/wb-switch
 
 FROM debian:trixie-slim

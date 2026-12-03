@@ -45,32 +45,53 @@ pub(super) async fn send(
         let settings = proxy.settings.lock().unwrap();
         candidates(model, &settings, &accounts).collect()
     };
-    let mut connection_error = None;
-    for account in candidates {
-        let id = account["id"].as_str().unwrap();
-        request.select(id);
-        let current = if account::get_str(account, "access_token").is_none() {
-            refresh::refresh_account_token(account.clone()).await
+    let mut preflight_error = None;
+    for candidate in candidates {
+        let id = candidate["id"].as_str().unwrap();
+        let Some(account) = proxy.find_account(id).filter(|account| {
+            account::variant_of(account) == model.provider && can_authenticate(account)
+        }) else {
+            continue;
+        };
+        if account::get_str(&account, "access_token").is_none() {
+            refresh::refresh_account_token(account).await;
         } else {
-            refresh::ensure_fresh_token(account.clone(), &config::load_checkin_config()).await
+            refresh::ensure_fresh_token(account, &config::load_checkin_config()).await;
+        }
+        let Some(current) = proxy.find_account(id).filter(|account| {
+            account::variant_of(account) == model.provider
+                && !proxy
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .disabled_accounts
+                    .contains(id)
+        }) else {
+            continue;
         };
         if current["needs_relogin"] == true {
-            return Err(ApiError::new(
+            request.select(&current);
+            preflight_error = Some(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "upstream_authentication_error",
                 "WorkBuddy account needs to log in",
             ));
+            continue;
         }
         if account::get_str(&current, "access_token").is_none()
             || refresh::expires_soon(&current, 0)
         {
-            return Err(ApiError::new(
+            request.select(&current);
+            request.account_status(Some("upstream_error"));
+            preflight_error = Some(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
                 "WorkBuddy token refresh failed",
             ));
+            continue;
         }
-        let url = endpoint(proxy, id, account::variant_of(&current));
+        request.select(&current);
+        let url = format!("{}/v2/chat/completions", base(proxy, id, model.provider));
         let mut headers = account::build_auth_headers(&current);
         headers.insert("Accept".into(), "text/event-stream".into());
         let mut upstream = proxy.client.post(url);
@@ -82,12 +103,12 @@ pub(super) async fn send(
             // 只有连接建立失败才换号。已收到响应或已发送的请求均走原错误路径。
             Err(error) if error.is_connect() => {
                 request.account_status(Some("upstream_error"));
-                connection_error = Some(ApiError::transport(error));
+                preflight_error = Some(ApiError::transport(error));
             }
             Err(error) => return Err(ApiError::transport(error)),
         }
     }
-    Err(connection_error.unwrap_or_else(|| {
+    Err(preflight_error.unwrap_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "account_unavailable",
@@ -96,14 +117,13 @@ pub(super) async fn send(
     }))
 }
 
-fn endpoint(_proxy: &Proxy, _id: &str, variant: WbVariant) -> String {
+pub(super) fn base<'a>(_proxy: &'a Proxy, _id: &str, variant: WbVariant) -> &'a str {
     #[cfg(test)]
     if let Some(url) = _proxy.upstreams.get(_id) {
-        return format!("{url}/v2/chat/completions");
+        return url;
     }
-    let base = match variant {
+    match variant {
         WbVariant::Cn => "https://copilot.tencent.com",
         WbVariant::Ai => variant.api_endpoint(),
-    };
-    format!("{base}/v2/chat/completions")
+    }
 }
