@@ -5,13 +5,19 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+};
 use futures_util::{future::join_all, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use wb_switch_core::modules::{account, checkin, config, credits, refresh};
 
-use super::{discovery, scheduler, Proxy};
+use super::{discovery, scheduler, ApiError, Proxy};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub(super) struct CreditState {
@@ -20,6 +26,12 @@ pub(super) struct CreditState {
 }
 
 pub(super) type CreditSlot = Arc<CreditState>;
+
+#[derive(Clone, Copy)]
+enum CreditRefresh {
+    Scheduled,
+    Manual,
+}
 
 pub(super) fn spawn(proxy: Proxy) -> [JoinHandle<()>; 4] {
     let sign_in = Arc::new(Notify::new());
@@ -153,7 +165,7 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
     let mut running = HashSet::new();
     let mut pending = FuturesUnordered::new();
     let mut catalog_attempts = HashMap::<String, (Value, tokio::time::Instant)>::new();
-    let interval = Duration::from_secs(30 * 60);
+    let interval = REFRESH_INTERVAL;
     let mut next_tick = tokio::time::Instant::now();
     loop {
         let now = tokio::time::Instant::now();
@@ -199,7 +211,13 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
                 pending.push(async move {
                     match job {
                         Maintenance::Credit => {
-                            query_credit(proxy, &account, interval, fetch_credit).await;
+                            let _ = query_credit(
+                                proxy,
+                                &account,
+                                CreditRefresh::Scheduled,
+                                fetch_credit,
+                            )
+                            .await;
                         }
                         Maintenance::Catalog => {
                             let _ = discovery::discover(proxy, &account).await;
@@ -209,9 +227,21 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
                 });
             }
         }
+        let recent_credit_deadlines = proxy
+            .credit_pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|slot| {
+                let recent = slot.recent.try_lock().ok()?;
+                Some(tokio::time::Instant::from_std(recent.as_ref()?.0) + interval)
+            })
+            .filter(|due| *due > now)
+            .min();
         let deadline = catalog_attempts
             .values()
             .map(|(_, last)| *last + interval)
+            .chain(recent_credit_deadlines)
             .filter(|due| *due > now)
             .fold(next_tick, std::cmp::min);
         let next_refresh = tokio::time::sleep_until(deadline);
@@ -264,32 +294,91 @@ async fn fetch_upstream_credit(account: Value) -> Value {
     credits::get_credit_expiry(&account).await
 }
 
+pub(super) async fn refresh_credit(
+    State(proxy): State<Proxy>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let account = proxy.find_account(&id).ok_or_else(account_not_found)?;
+    let result = query_credit(
+        &proxy,
+        &account,
+        CreditRefresh::Manual,
+        fetch_upstream_credit,
+    )
+    .await?;
+    if result["ok"] == true {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "credit_refresh_failed",
+            credit_error(&result),
+        ))
+    }
+}
+
+fn account_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "account_not_found", "账号不存在")
+}
+
+fn credit_account(proxy: &Proxy, previous: &Value) -> Result<Value, ApiError> {
+    let current = proxy
+        .find_account(previous["id"].as_str().unwrap())
+        .ok_or_else(account_not_found)?;
+    if current["loginId"] != previous["loginId"]
+        || account::variant_of(&current) != account::variant_of(previous)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "account_changed",
+            "账号已重新授权，请刷新新会话的余额",
+        ));
+    }
+    Ok(current)
+}
+
 async fn query_credit<F: std::future::Future<Output = Value> + Send>(
     proxy: &Proxy,
     previous: &Value,
-    freshness: Duration,
-    fetch_credit: impl Fn(Value) -> F,
-) -> Value {
+    refresh: CreditRefresh,
+    fetch_credit: impl FnOnce(Value) -> F,
+) -> Result<Value, ApiError> {
+    let requested_at = Instant::now();
     let id = previous["id"].as_str().unwrap();
     let slot = credit_slot(proxy, id);
     let mut recent = slot.recent.lock().await;
-    let Some(account) = proxy.find_account(id) else {
-        return json!({"ok":false,"error":"账号不存在"});
-    };
-    let invalidated = slot.invalidated.swap(false, Ordering::AcqRel);
-    if let Some((at, login, result)) = recent.as_ref().filter(|_| !invalidated) {
-        if login == &account["loginId"] && at.elapsed() < freshness {
-            return result.clone();
+    let account = credit_account(proxy, previous)?;
+    if !scheduler::can_authenticate(&account) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "account_needs_login",
+            "账号需要重新授权",
+        ));
+    }
+    if let Some((at, login, result)) = recent.as_ref() {
+        let reuse = match refresh {
+            CreditRefresh::Scheduled => {
+                !slot.invalidated.load(Ordering::Acquire) && at.elapsed() < REFRESH_INTERVAL
+            }
+            // A result that completed while waiting for the lock is shared.
+            CreditRefresh::Manual => *at > requested_at,
+        };
+        if reuse && login == &account["loginId"] {
+            return Ok(result.clone());
         }
     }
+    slot.invalidated.swap(false, Ordering::AcqRel);
     let mut result = fetch_credit(account.clone()).await;
     let checked_at = config::now_ms();
     if result["updatedAt"].is_null() {
         result["updatedAt"] = json!(checked_at);
     }
-    record_credit(proxy, &account, &result, checked_at);
+    if !record_credit(proxy, &account, &result, checked_at) {
+        // The same account can be removed or reauthorized during the request.
+        credit_account(proxy, &account)?;
+    }
     *recent = Some((Instant::now(), account["loginId"].clone(), result.clone()));
-    result
+    Ok(result)
 }
 
 fn credit_slot(proxy: &Proxy, id: &str) -> CreditSlot {
@@ -302,30 +391,105 @@ fn credit_slot(proxy: &Proxy, id: &str) -> CreditSlot {
         .clone()
 }
 
-pub(super) fn record_credit(proxy: &Proxy, account: &Value, result: &Value, checked_at: i64) {
+fn credit_error(result: &Value) -> &str {
+    result["error"].as_str().unwrap_or("积分查询失败")
+}
+
+pub(super) fn record_credit(
+    proxy: &Proxy,
+    account: &Value,
+    result: &Value,
+    checked_at: i64,
+) -> bool {
     proxy.observe_account(account, |entry| {
         if result["ok"] == true {
             entry.credit = Some(result.clone());
             entry.credit_error = None;
         } else {
-            entry.credit_error = Some((
-                checked_at,
-                result["error"]
-                    .as_str()
-                    .unwrap_or("积分查询失败")
-                    .to_owned(),
-            ));
-            if entry.credit.is_none() {
-                entry.credit = Some(result.clone());
-            }
+            entry.credit_error = Some((checked_at, credit_error(result).to_owned()));
         }
         true
-    });
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_refresh_bypasses_completed_cache_and_joins_in_flight_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Arc::new(super::super::Server::new(dir.path().to_owned()).unwrap());
+        let account = json!({"id":"test","loginId":"session","access_token":"mock"});
+        super::super::write_state(&dir.path().join("accounts.json"), &[&account]).unwrap();
+
+        query_credit(&proxy, &account, CreditRefresh::Scheduled, |_| async {
+            json!({"ok":true,"totalRemaining":20,"soonestExpireAt":100,"updatedAt":10})
+        })
+        .await
+        .unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let manual = query_credit(&proxy, &account, CreditRefresh::Manual, |_| async {
+            wait.await.unwrap();
+            json!({"ok":true,"totalRemaining":25,"soonestExpireAt":200,"updatedAt":15})
+        });
+        tokio::pin!(manual);
+        assert!(futures_util::poll!(&mut manual).is_pending());
+        let scheduled = query_credit(&proxy, &account, CreditRefresh::Scheduled, |_| async {
+            panic!("scheduled refresh should join the manual query")
+        });
+        let second_manual = query_credit(&proxy, &account, CreditRefresh::Manual, |_| async {
+            panic!("a second manual refresh should join the in-flight query")
+        });
+        tokio::pin!(scheduled, second_manual);
+        assert!(futures_util::poll!(&mut scheduled).is_pending());
+        assert!(futures_util::poll!(&mut second_manual).is_pending());
+        release.send(()).unwrap();
+        let (first, second, third) = tokio::join!(manual, scheduled, second_manual);
+        let first = first.unwrap();
+        assert_eq!(first["totalRemaining"], 25);
+        assert_eq!(first, second.unwrap());
+        assert_eq!(first, third.unwrap());
+
+        let failed = query_credit(&proxy, &account, CreditRefresh::Manual, |_| async {
+            json!({"ok":false,"error":"上游暂不可用"})
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed["ok"], false);
+        proxy.flush().await;
+        let restarted = super::super::Server::new(dir.path().to_owned()).unwrap();
+        let observations = restarted.observations.lock().unwrap();
+        assert_eq!(&observations["test"].credit, &Some(first));
+        assert_eq!(
+            observations["test"].credit_error.as_ref().unwrap().1,
+            "上游暂不可用"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_discards_results_after_login_changes_or_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Arc::new(super::super::Server::new(dir.path().to_owned()).unwrap());
+        let path = dir.path().join("accounts.json");
+        let account = json!({"id":"test","loginId":"old","access_token":"mock"});
+        for (next, status) in [
+            (
+                json!([{"id":"test","loginId":"new","access_token":"mock"}]),
+                StatusCode::CONFLICT,
+            ),
+            (json!([]), StatusCode::NOT_FOUND),
+        ] {
+            super::super::write_state(&path, &[&account]).unwrap();
+            let result = query_credit(&proxy, &account, CreditRefresh::Manual, |_| async {
+                super::super::write_state(&path, &next).unwrap();
+                json!({"ok":true,"totalRemaining":20})
+            })
+            .await;
+            assert_eq!(result.unwrap_err().status, status);
+            assert!(proxy.observations.lock().unwrap().is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn login_wakes_maintenance_and_duplicate_events_share_the_credit_result() {

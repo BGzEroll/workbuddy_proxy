@@ -1,7 +1,6 @@
 services:
   workbuddy-proxy:
-    build: .
-    image: workbuddy-proxy:local
+    image: replace-with-dockerhub-username/workbuddy-proxy:latest
     restart: unless-stopped
     ports:
       - "8080:8080"

@@ -474,6 +474,10 @@ fn routes(proxy: Proxy) -> Router {
             get(|| async { Json(config::load_checkin_logs()) }),
         )
         .route("/api/accounts/:id", post(edit_account))
+        .route(
+            "/api/accounts/:id/credits",
+            post(automation::refresh_credit),
+        )
         .merge(crate::api::oauth_routes())
         .with_state(proxy)
         .merge(api)
@@ -556,7 +560,7 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
                 "checkin_at":observation.and_then(|entry| entry.checkin_at),
                 "today_checked_in":checked_in,
                 "catalog":observation.and_then(|entry| entry.catalog.as_ref()),
-            "catalog_error":observation.and_then(|entry| entry.catalog_error.as_ref()),
+                "catalog_error":observation.and_then(|entry| entry.catalog_error.as_ref()),
                 "model_tests":observation.map(|entry| &entry.tests),
                 "last_error":current_runtime.and_then(|entry| entry.last_error),
                 "last_error_at":current_runtime.and_then(|entry| entry.error_at),

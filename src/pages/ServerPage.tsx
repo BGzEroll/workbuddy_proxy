@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { modelRows, region, type Account, type Variant } from '../models'
+import { startStatusPolling } from '../statusPolling'
 
 type Page = 'api' | 'accounts' | 'logs'
 type Entry = {
@@ -18,8 +19,8 @@ const tabs: Record<Page, string> = { api: 'API 接入', accounts: '账号管理'
 const date = (value?: number | null) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '—'
 const number = (value?: number | null) => value == null ? '—' : value.toLocaleString('zh-CN')
 
-async function api<T>(path: string, data?: unknown): Promise<T> {
-  const response = await fetch(path, data === undefined ? undefined : {
+async function api<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(path, data === undefined ? { signal, cache: 'no-store' } : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
@@ -94,15 +95,17 @@ function Models({ accounts }: { accounts: Account[] }) {
   </section>
 }
 
-function AccountCard({ account, position, total, edit, reauthorize, refresh }: {
+function AccountCard({ account, position, total, edit, reauthorize, refresh, refreshBalance }: {
   account: Account; position: number; total: number
   edit: (id: string, patch: unknown) => Promise<void>
   reauthorize: (region: Variant) => Promise<void>
   refresh: (id: string) => Promise<void>
+  refreshBalance: (id: string) => Promise<void>
 }) {
   const [note, setNote] = useState(account.note ?? '')
+  const [refreshingBalance, setRefreshingBalance] = useState(false)
   const state = account.maintenance
-  const maintenanceErrors = [state.checkin_error, state.credit_error, state.catalog_error]
+  const maintenanceErrors = [state.checkin_error, state.catalog_error]
   const latest = maintenanceErrors.reduce<[number, string] | null>(
     (recent, error) => error && (!recent || error[0] > recent[0]) ? error : recent, null,
   )
@@ -120,11 +123,13 @@ function AccountCard({ account, position, total, edit, reauthorize, refresh }: {
       </div>
     </div>
     <dl className="account-grid">
-      <div><dt>积分余额</dt><dd>{number(state.credit?.totalRemaining)} / {number(state.credit?.totalCapacity)}</dd></div>
+      <div><dt>积分余额</dt><dd>{number(state.credit?.totalRemaining)} / {number(state.credit?.totalCapacity)}
+        {state.credit_error && <small className="error">查询失败 · {state.credit_error[1]}</small>}
+      </dd></div>
       <div><dt>最近积分到期</dt><dd>{date(state.credit?.soonestExpireAt)}</dd></div>
       <div><dt>今日签到</dt><dd>{account.variant === 'ai' ? '国际版未开放' : state.today_checked_in ? '已签到' : '待确认'} <small>{date(state.checkin_at)}</small></dd></div>
       <div><dt>Token 状态</dt><dd>{token} <small>{account.expiresAt ? `到期 ${date(account.expiresAt)}` : ''}</small></dd></div>
-      <div><dt>最近积分维护</dt><dd>{date(state.credit?.updatedAt ?? state.credit_error?.[0])}</dd></div>
+      <div><dt>最近余额查询</dt><dd>{date(Math.max(state.credit?.updatedAt ?? 0, state.credit_error?.[0] ?? 0))}</dd></div>
       <div><dt>最近 Token 刷新</dt><dd>{date(account.refreshedAt)}</dd></div>
     </dl>
     {error && <p className="error">最近异常 · {error}</p>}
@@ -134,6 +139,10 @@ function AccountCard({ account, position, total, edit, reauthorize, refresh }: {
         <button className="quiet small" disabled={note.trim() === (account.note ?? '')}>保存备注</button>
       </form>
       <div className="actions">
+        <button className="quiet small" disabled={refreshingBalance} aria-busy={refreshingBalance} onClick={async () => {
+          setRefreshingBalance(true)
+          try { await refreshBalance(account.id) } finally { setRefreshingBalance(false) }
+        }}>{refreshingBalance ? '查询余额中…' : '刷新余额'}</button>
         <button className="quiet small" onClick={() => void refresh(account.id)}>刷新目录</button>
         <button className="quiet small" onClick={() => void reauthorize(account.variant)}>重新授权</button>
         <button className="danger small" onClick={() => {
@@ -153,20 +162,25 @@ export default function ServerPage() {
   const [starting, setStarting] = useState(false)
   const [history, setHistory] = useState<Receipt[]>([])
   const [showHistory, setShowHistory] = useState(false)
+  const statusPolling = useRef<ReturnType<typeof startStatusPolling<Status>>>(null)
   const base = `${location.origin}/v1`
 
-  async function load() {
-    try {
-      setStatus(await api<Status>('/api/proxy/status'))
-      setOffline(false)
-    } catch {
-      setOffline(true)
-    }
+  function load() {
+    return statusPolling.current?.refresh()
   }
   useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => void load(), 5000)
-    return () => clearInterval(timer)
+    const polling = startStatusPolling(
+      signal => api<Status>('/api/proxy/status', undefined, signal),
+      next => {
+        if (next) setStatus(next)
+        setOffline(!next)
+      },
+    )
+    statusPolling.current = polling
+    return () => {
+      polling.stop()
+      statusPolling.current = null
+    }
   }, [])
   useEffect(() => {
     if (!login) return
@@ -211,6 +225,15 @@ export default function ServerPage() {
       const result = await api<{ refresh_error?: string }>('/api/proxy/discovery', { accountId: id })
       await load()
       if (result.refresh_error) throw new Error(result.refresh_error)
+    })
+  }
+  async function refreshBalance(id: string) {
+    await action(async () => {
+      try {
+        await api(`/api/accounts/${id}/credits`, {})
+      } finally {
+        await load()
+      }
     })
   }
   const accounts = status?.accounts ?? []
@@ -258,7 +281,7 @@ export default function ServerPage() {
         </section>}
         {!accounts.length && !login && <p className="panel empty">登录后，账号会自动参与推理与后台维护。</p>}
         {accounts.map((account, position) => <AccountCard key={account.id} account={account} position={position}
-          total={accounts.length} edit={edit} reauthorize={authorize} refresh={refresh} />)}
+          total={accounts.length} edit={edit} reauthorize={authorize} refresh={refresh} refreshBalance={refreshBalance} />)}
       </>}
       {page === 'logs' && <section className="panel"><div className="table-scroll"><table>
         <thead><tr><th>时间 / 请求 ID</th><th>模型</th><th>账号</th><th>HTTP</th><th>输入 / 输出 / 缓存</th><th>首 Token / 总耗时</th><th>上游错误</th></tr></thead>
