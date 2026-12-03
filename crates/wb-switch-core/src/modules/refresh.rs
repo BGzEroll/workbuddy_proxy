@@ -1,18 +1,11 @@
-//! Token 刷新与保活。
-//!
-//! 对照 server.py `refresh_account_token` / `ensure_fresh_token` /
-//! `run_keepalive_cycle`。
-
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::modules::account::{self, build_auth_headers, upsert_account};
-use crate::modules::config::{
-    accounts_file, http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
-};
+use crate::modules::account::{self, build_auth_headers};
+use crate::modules::config::{accounts_file, http_request, norm_ts, now_ms};
 
 type RefreshLocks = HashMap<String, Weak<tokio::sync::Mutex<()>>>;
 static LOCKS: OnceLock<Mutex<RefreshLocks>> = OnceLock::new();
@@ -26,8 +19,6 @@ pub fn refreshing(id: &str) -> bool {
             .is_some_and(|lock| lock.strong_count() > 0)
     })
 }
-
-static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
 fn refresh_url(account: &Value) -> String {
@@ -103,15 +94,7 @@ where
     }
     let updated = refresh_tokens(current.clone(), send).await;
     match account::save_refresh(&path, &current, &updated) {
-        Ok(Some(saved)) => {
-            if cfg!(windows) && current["access_token"] != saved["access_token"] {
-                let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
-                    &saved,
-                    current["access_token"].as_str(),
-                );
-            }
-            saved
-        }
+        Ok(Some(saved)) => saved,
         _ => {
             let mut unavailable = current;
             unavailable["needs_relogin"] = json!(true);
@@ -200,18 +183,10 @@ where
     };
     account["expiresAt"] = json!(new_exp);
     account["expiresAt"] = json!(access_expiry(&account));
-    let fallback_rt_exp = norm_ts(
-        account
-            .get("auth_raw")
-            .and_then(|a| a.get("refreshExpiresAt")),
-    );
-    let mut new_rt_exp = norm_ts(
+    let new_rt_exp = norm_ts(
         data.get("refreshExpiresAt")
             .or_else(|| data.get("refresh_expires_at")),
     );
-    if new_rt_exp.is_none() {
-        new_rt_exp = fallback_rt_exp;
-    }
     let new_rt_exp = match new_rt_exp {
         Some(v) => Some(v),
         None => data
@@ -229,87 +204,20 @@ where
     account
 }
 
-/// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
-pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
-    let lazy_h = cfg
-        .get("lazy_refresh_hours")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(24);
-    let exp = access_expiry(&account);
-    let stale = match exp {
-        Some(e) => now_ms() >= e || e - now_ms() < lazy_h * 3600 * 1000,
-        None => true,
-    };
-    let has_rt = !account
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .is_empty();
-    if stale && has_rt {
-        account = refresh_account_token(account).await;
+pub fn can_refresh(account: &Value) -> bool {
+    account["needs_relogin"] != true
+        && account::get_str(account, "refresh_token").is_some()
+        && norm_ts(account.get("refreshExpiresAt")).is_none_or(|at| at > now_ms())
+}
+
+pub async fn ensure_fresh_token(account: Value) -> Value {
+    if can_refresh(&account)
+        && (account::get_str(&account, "access_token").is_none()
+            || expires_soon(&account, 3_600_000))
+    {
+        return refresh_account_token(account).await;
     }
     account
-}
-
-/// 保活检查：每天由后台循环调用一次，默认（keepalive_days <= 0）无条件刷新
-/// 全部带 refresh token 的账号；keepalive_days > 0 时仅刷新剩余不足该天数的账号。
-///
-/// 高频保活是为了避免官方服务端清理闲置的 refresh 会话——曾出现闲置数天后
-/// 刷新返回 12153 invalid_grant（Session doesn't have required client）导致
-/// 账号被迫重新登录。
-pub async fn run_keepalive_cycle() -> Value {
-    run_keepalive_for(account::load_accounts()).await
-}
-
-pub async fn run_keepalive_for(accounts: Vec<Value>) -> Value {
-    let Some(_guard) = RunFlagGuard::try_acquire(&KEEPALIVE_RUNNING) else {
-        return json!({"skipped": "already_running"});
-    };
-    let cfg = load_checkin_config();
-    let keep_days = cfg
-        .get("keepalive_days")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let total = accounts.len();
-    let mut results: Vec<Value> = Vec::new();
-    for mut acc in accounts {
-        let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
-        let stale = keep_days <= 0
-            || match exp {
-                Some(e) => now_ms() >= e || e - now_ms() < keep_days * 24 * 3600 * 1000,
-                None => true,
-            };
-        if !stale {
-            continue;
-        }
-        if acc
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            acc["needs_relogin"] = json!(true);
-            acc["needs_relogin_reason"] = json!("缺少 refresh token，无法保活，需重新登录");
-            let _ = upsert_account(&acc);
-            results.push(json!({
-                "email": crate::modules::account::account_display_name(&acc),
-                "status": "missing_rt",
-            }));
-            continue;
-        }
-        let fresh = refresh_account_token(acc).await;
-        let failed = fresh.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true);
-        results.push(json!({
-            "email": crate::modules::account::account_display_name(&fresh),
-            "status": if failed { "failed" } else { "ok" },
-            "error": if failed {
-                fresh.get("needs_relogin_reason").and_then(|v| v.as_str()).map(|s| s.to_string())
-            } else {
-                None
-            },
-        }));
-    }
-    json!({"checked": total, "refreshed": results})
 }
 
 #[cfg(test)]

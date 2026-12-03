@@ -30,14 +30,13 @@ async fn listen(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 impl Fixture {
-    async fn start(first: Option<Router>, second: Option<Router>, key: &str) -> Self {
-        Self::with_read_timeout(first, second, key, Duration::from_secs(900)).await
+    async fn start(first: Option<Router>, second: Option<Router>) -> Self {
+        Self::with_read_timeout(first, second, Duration::from_secs(900)).await
     }
 
     async fn with_read_timeout(
         first: Option<Router>,
         second: Option<Router>,
-        key: &str,
         read_timeout: Duration,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -51,8 +50,7 @@ impl Fixture {
         )
         .unwrap();
         let mut server = Server::new(directory.path().into()).unwrap();
-        server.settings.get_mut().unwrap().api_key = Some(key.into());
-        *server.client.get_mut().unwrap() = Client::builder()
+        server.client = Client::builder()
             .no_proxy()
             .read_timeout(read_timeout)
             .retry(reqwest::retry::never())
@@ -95,32 +93,34 @@ impl Fixture {
         }
     }
 
-    async fn configure(&self, accounts: &[&str], disabled: &[&str]) {
-        let disabled: Vec<_> = ["first", "second", "overseas"]
-            .into_iter()
-            .filter(|id| !accounts.contains(id) || disabled.contains(id))
-            .collect();
-        self.settings(json!({
-            "model_aliases":{"alias":"mock-native"},
-            "account_order":accounts,
-            "disabled_accounts":disabled,
-        }))
-        .await;
-    }
-
-    async fn settings(&self, patch: Value) {
+    async fn edit(&self, id: &str, edit: Value) {
         let response = self
             .client
-            .post(format!("{}/api/proxy/settings", self.base))
-            .json(&patch)
+            .post(format!("{}/api/accounts/{id}", self.base))
+            .json(&edit)
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    async fn configure(&self, order: &[&str], disabled: &[&str]) {
+        for id in ["first", "second", "overseas"] {
+            self.edit(
+                id,
+                json!({"pause": !order.contains(&id) || disabled.contains(&id)}),
+            )
+            .await;
+        }
+        for id in order.iter().rev() {
+            for _ in 0..2 {
+                self.edit(id, json!("up")).await;
+            }
+        }
     }
 
     async fn models(&self) -> Value {
-        let key = self.proxy.settings.lock().unwrap().api_key().to_owned();
+        let key = &self.proxy.api_key;
         self.client
             .get(format!("{}/v1/models", self.base))
             .bearer_auth(key)
@@ -133,21 +133,17 @@ impl Fixture {
     }
 
     async fn chat(&self, body: Value) -> HttpResponse {
-        let mut req = self
+        let req = self
             .client
             .post(format!("{}/v1/chat/completions", self.base))
             .json(&body);
-        let key = self.proxy.settings.lock().unwrap().api_key().to_owned();
-        if !key.is_empty() {
-            req = req.bearer_auth(key);
-        }
-        req.send().await.unwrap()
+        req.bearer_auth(&self.proxy.api_key).send().await.unwrap()
     }
 }
 
 fn chat_body(stream: bool) -> Value {
     json!({
-        "model": "alias", "stream": stream, "messages": [
+        "model": "mock-native", "stream": stream, "messages": [
             {"role":"system","content":"preserve this exactly"},
             {"role":"developer","content":"preserve this too"},
             {"role":"user","content":"你好"},
@@ -216,7 +212,7 @@ async fn nonstream_completion_normalizes_only_empty_refusals() {
             })])
         }),
     );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first"], &[]).await;
     for (input, expected) in [
         ("native JSON", Value::Null),
@@ -225,7 +221,7 @@ async fn nonstream_completion_normalizes_only_empty_refusals() {
     ] {
         let response = fixture
             .chat(json!({
-                "model":"alias","messages":[{"role":"user","content":input}]
+                "model":"mock-native","messages":[{"role":"user","content":input}]
             }))
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -237,7 +233,7 @@ async fn nonstream_completion_normalizes_only_empty_refusals() {
 
     let response = fixture
         .chat(json!({
-            "model":"alias","stream":true,"messages":[{"role":"user","content":"aggregated SSE"}]
+            "model":"mock-native","stream":true,"messages":[{"role":"user","content":"aggregated SSE"}]
         }))
         .await;
     assert!(response.text().await.unwrap().contains(r#""refusal":"""#));
@@ -257,7 +253,7 @@ async fn chat_preserves_request_and_parallel_tool_calls_reasoning_usage() {
             response_stream(chunks())
         }),
     );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first"], &[]).await;
     let (nonstream, stream) = {
         let nonstream = fixture.chat(chat_body(false)).await;
@@ -296,54 +292,9 @@ async fn chat_preserves_request_and_parallel_tool_calls_reasoning_usage() {
     .await
     .unwrap();
     fixture.proxy.flush().await;
-    let state: Metrics =
-        read_state(&fixture.proxy.directory.join("gateway-requests.json")).unwrap();
+    let state: Metrics = read_state(&fixture.proxy.directory.join("requests.json")).unwrap();
     assert_eq!(state.requests, 2);
     assert_eq!(state.recent[0].cached_tokens, Some(10));
-    let saved: Settings = read_state(&fixture.proxy.directory.join("gateway.json")).unwrap();
-    assert_eq!(saved.model_aliases["alias"], "mock-native");
-}
-
-#[tokio::test]
-async fn optional_key_only_applies_to_model_api() {
-    for key in ["", "private-lan-key"] {
-        let fixture = Fixture::start(None, None, key).await;
-        fixture.configure(&["first"], &[]).await;
-
-        let status = fixture
-            .client
-            .get(format!("{}/api/proxy/status", fixture.base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status: Value = status.json().await.unwrap();
-        assert_eq!(status["key_required"], !key.is_empty());
-        assert!(status["accounts"][0].get("access_token").is_none());
-
-        let models = fixture.client.get(format!("{}/v1/models", fixture.base));
-        let anonymous = models.try_clone().unwrap().send().await.unwrap();
-        assert_eq!(
-            anonymous.status(),
-            if key.is_empty() {
-                StatusCode::OK
-            } else {
-                StatusCode::UNAUTHORIZED
-            }
-        );
-        let valid = models.bearer_auth(key).send().await.unwrap();
-        assert_eq!(
-            valid.json::<Value>().await.unwrap()["data"][0]["id"],
-            "alias"
-        );
-
-        let failed = fixture.chat(chat_body(false)).await;
-        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            failed.json::<Value>().await.unwrap()["error"]["type"],
-            "upstream_connection_error"
-        );
-    }
 }
 
 #[tokio::test]
@@ -371,11 +322,11 @@ async fn upstream_limits_and_denials_do_not_switch_accounts() {
             }
         }),
     );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first", "second"], &[]).await;
     for code in [429, 401, 402, 403, 503] {
         let response = fixture
-            .chat(json!({"model":"alias","messages":[{"role":"user","content":code.to_string()}]}))
+            .chat(json!({"model":"mock-native","messages":[{"role":"user","content":code.to_string()}]}))
             .await;
         assert_eq!(response.status().as_u16(), code);
         assert_eq!(response.headers()[header::RETRY_AFTER], "10");
@@ -392,7 +343,7 @@ async fn selects_an_authorized_account_in_configured_order() {
             response_stream(chunks())
         }),
     );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first", "second"], &["first"]).await;
     assert_eq!(
         fixture.chat(chat_body(false)).await.status(),
@@ -417,7 +368,7 @@ async fn fails_over_only_after_connection_establishment_fails() {
             response_stream(chunks())
         }),
     );
-    let fixture = Fixture::start(None, Some(upstream), "").await;
+    let fixture = Fixture::start(None, Some(upstream)).await;
     fixture.configure(&["first", "second"], &[]).await;
     assert_eq!(
         fixture.chat(chat_body(false)).await.status(),
@@ -455,7 +406,7 @@ async fn simultaneous_streams_are_allowed_and_disconnect_cancels_upstream() {
             }
         }),
     );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first"], &[]).await;
     let mut streams = Vec::new();
     for _ in 0..5 {
@@ -493,56 +444,12 @@ async fn long_context_is_not_rejected_or_truncated_locally() {
             }),
         )
         .layer(DefaultBodyLimit::disable());
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first"], &[]).await;
     let response = fixture
-        .chat(json!({"model":"alias","messages":[{"role":"user","content":"x".repeat(text_len)}]}))
+        .chat(json!({"model":"mock-native","messages":[{"role":"user","content":"x".repeat(text_len)}]}))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[test]
-fn legacy_models_keep_aliases_and_the_first_occurrence_of_each_account() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("gateway.json");
-    write_state(&path, &json!({
-        "models":[
-            {"id":"real-id","upstream_model":"real-id","account_ids":["second","first"]},
-            {"id":"old-alias","upstream_model":"real-id","account_id":"second"},
-            {"id":"alt-alias","upstream_model":"other-id","account_ids":["overseas","second"],"enabled":false}
-        ],
-        "disabled_accounts":["overseas"],
-        "api_key":"legacy-key",
-        "discover_models":false,
-    })).unwrap();
-    let server = Server::new(directory.path().into()).unwrap();
-    let settings = server.settings.lock().unwrap();
-    assert_eq!(settings.account_order, ["second", "first", "overseas"]);
-    assert_eq!(settings.model_aliases["old-alias"], "real-id");
-    assert_eq!(settings.model_aliases["alt-alias"], "other-id");
-    assert!(!settings.model_aliases.contains_key("real-id"));
-    assert!(settings.disabled_accounts.contains("overseas"));
-    assert_eq!(settings.api_key(), "legacy-key");
-    let saved: Value = read_state(&path).unwrap();
-    assert!(saved.get("models").is_none());
-    assert!(saved.get("discover_models").is_none());
-    let reloaded = Server::new(directory.path().into()).unwrap();
-    assert_eq!(
-        reloaded.settings.lock().unwrap().account_order,
-        settings.account_order
-    );
-}
-
-#[test]
-fn fresh_install_has_a_fixed_openai_style_key() {
-    let directory = tempfile::tempdir().unwrap();
-    let server = Server::new(directory.path().into()).unwrap();
-    let settings = server.settings.lock().unwrap();
-    let key = settings.api_key().strip_prefix("sk-").unwrap();
-    assert_eq!(key.len(), 48);
-    assert!(key.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-    assert_eq!(settings.api_key(), DEFAULT_API_KEY);
-    assert!(settings.model_aliases.is_empty());
 }
 
 #[tokio::test]
@@ -554,7 +461,7 @@ async fn upstream_decides_unlisted_model_ids_with_an_empty_directory() {
             id => panic!("unexpected model {id}"),
         }
     }));
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     assert_eq!(fixture.models().await["data"], json!([]));
     let request = |id| json!({"model":id,"messages":[{"role":"user","content":"hello"}]});
     assert_eq!(fixture.chat(request("fresh-upstream")).await.status(), 200);
@@ -571,7 +478,7 @@ async fn upstream_decides_unlisted_model_ids_with_an_empty_directory() {
 }
 
 #[tokio::test]
-async fn shared_model_prefers_verified_access_and_uses_global_order_for_ties() {
+async fn shared_model_always_uses_global_order() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let upstream = Router::new().route(
         "/v2/chat/completions",
@@ -589,7 +496,7 @@ async fn shared_model_prefers_verified_access_and_uses_global_order_for_ties() {
             }
         }),
     );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     for id in ["overseas", "first"] {
         let account = fixture.proxy.find_account(id).unwrap();
         fixture.proxy.observe_account(&account, |entry| {
@@ -607,11 +514,11 @@ async fn shared_model_prefers_verified_access_and_uses_global_order_for_ties() {
     }
     assert_eq!(
         fixture.models().await["data"],
-        json!([{"id":"shared","object":"model","owned_by":"workbuddy"}])
+        json!([{"id":"shared","created":0,"object":"model","owned_by":"workbuddy"}])
     );
     let request = json!({"model":"shared","messages":[{"role":"user","content":"hi"}]});
     fixture
-        .settings(json!({"account_order":["overseas","first","second"]}))
+        .configure(&["overseas", "first", "second"], &[])
         .await;
     assert_eq!(fixture.chat(request.clone()).await.status(), 200);
     let overseas = fixture.proxy.find_account("overseas").unwrap();
@@ -626,14 +533,12 @@ async fn shared_model_prefers_verified_access_and_uses_global_order_for_ties() {
         fixture.proxy.metrics.lock().unwrap().recent[0].provider,
         Some(WbVariant::Ai)
     );
-    fixture
-        .settings(json!({"disabled_accounts":["overseas"]}))
-        .await;
+    fixture.edit("overseas", json!({"pause":true})).await;
     assert_eq!(fixture.chat(request).await.status(), 200);
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         [
-            "Bearer first-test-token",
+            "Bearer ai-test-token",
             "Bearer ai-test-token",
             "Bearer first-test-token"
         ]
@@ -651,16 +556,16 @@ async fn text_and_initial_application_errors() {
             json!({"choices":[{"index":0,"delta":{"content":"天"},"finish_reason":"stop"}]}),
         ])
     }));
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first"], &[]).await;
     let text = fixture
-        .chat(json!({"model":"alias","messages":[{"role":"user","content":"hi"}]}))
+        .chat(json!({"model":"mock-native","messages":[{"role":"user","content":"hi"}]}))
         .await;
     let text: Value = text.json().await.unwrap();
     assert_eq!(text["choices"][0]["message"]["content"], "春天");
     assert!(text.get("usage").is_none());
     let quota = fixture
-        .chat(json!({"model":"alias","stream":true,"messages":[{"role":"user","content":"quota"}]}))
+        .chat(json!({"model":"mock-native","stream":true,"messages":[{"role":"user","content":"quota"}]}))
         .await;
     assert_eq!(quota.status(), StatusCode::PAYMENT_REQUIRED);
 }
@@ -684,11 +589,11 @@ async fn stream_waits_for_all_choices_trailing_usage_and_done() {
         };
         ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(events)).into_response()
     }));
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first"], &[]).await;
     for case in ["complete", "early", "eof", "error"] {
         for streaming in [false, true] {
-            let response = fixture.chat(json!({"model":"alias", "n":2, "stream":streaming, "messages":[{"role":"user","content":case}]})).await;
+            let response = fixture.chat(json!({"model":"mock-native", "n":2, "stream":streaming, "messages":[{"role":"user","content":case}]})).await;
             let code = response.status();
             let output = response.text().await.unwrap();
             if streaming {
@@ -766,7 +671,7 @@ async fn model_catalog_snapshots_are_recoverable_and_inference_verifies_access()
                 }
             }),
         );
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first", "second"], &[]).await;
     let list = |id: &'static str| {
         let req = fixture
@@ -831,39 +736,26 @@ async fn model_catalog_snapshots_are_recoverable_and_inference_verifies_access()
     assert_eq!(refresh["fetched_at"], first["fetched_at"]);
     assert_eq!(refresh["refresh_error"], "catalog offline");
 
+    let listed = fixture.models().await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 2);
+    fixture.edit("second", json!({"pause":true})).await;
+    assert_eq!(fixture.models().await["data"].as_array().unwrap().len(), 1);
+    fixture.configure(&["first", "second"], &["first"]).await;
     let mut generic = chat_body(false);
-    generic["account_id"] = json!("second");
     generic["messages"][0]["content"] = json!("generic forbidden");
-    let response = fixture
-        .client
-        .post(format!("{}/api/proxy/test", fixture.base))
-        .json(&generic)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(fixture.chat(generic).await.status(), StatusCode::FORBIDDEN);
     assert!(fixture.proxy.observations.lock().unwrap()["second"]
         .tests
         .is_empty());
-    for (id, status, expected) in [
-        ("first", StatusCode::OK, "verified"),
-        ("second", StatusCode::FORBIDDEN, "denied"),
-    ] {
-        let mut body = chat_body(false);
-        body["account_id"] = json!(id);
-        let result = fixture
-            .client
-            .post(format!("{}/api/proxy/test", fixture.base))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(result.status(), status);
-        assert_eq!(
-            fixture.proxy.observations.lock().unwrap()[id].tests["mock-native"].0,
-            expected
-        );
-    }
+    assert_eq!(
+        fixture.chat(chat_body(false)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture.proxy.observations.lock().unwrap()["second"].tests["mock-native"].0,
+        "denied"
+    );
+    fixture.configure(&["first", "second"], &[]).await;
     let accounts_path = fixture.proxy.directory.join("accounts.json");
     let mut accounts = fixture.proxy.accounts();
     accounts[0]["loginId"] = json!("new-login");
@@ -878,7 +770,13 @@ async fn model_catalog_snapshots_are_recoverable_and_inference_verifies_access()
         .json()
         .await
         .unwrap();
-    assert!(status["account_status"]["first"]["model_tests"].is_null());
+    assert!(status["accounts"][0]["maintenance"]["model_tests"].is_null());
+    assert_eq!(
+        fixture.models().await["data"].as_array().unwrap()[0]["id"],
+        "other-model"
+    );
+    fixture.edit("second", json!("delete")).await;
+    assert_eq!(fixture.models().await["data"], json!([]));
 }
 
 #[tokio::test]
@@ -888,17 +786,17 @@ async fn upstream_channel_rejection_preserves_code_and_request_id() {
         assert_eq!(body["reasoning_effort"], "max");
         (StatusCode::BAD_REQUEST, Json(json!({"code":11128,"message":"Illegal API invocation from an unapproved channel","requestId":"example-upstream-id"})))
     }));
-    let fixture = Fixture::start(Some(upstream), None, "").await;
+    let fixture = Fixture::start(Some(upstream), None).await;
     fixture.configure(&["first", "second"], &[]).await;
-    let response = fixture.chat(json!({"model":"alias","messages":[{"role":"developer","content":"example"}],"reasoning_effort":"max"})).await;
+    let response = fixture.chat(json!({"model":"mock-native","messages":[{"role":"developer","content":"example"}],"reasoning_effort":"max"})).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["upstream_code"], 11128);
     assert_eq!(body["error"]["upstream_request_id"], "example-upstream-id");
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("channel verification"));
+    assert_eq!(
+        body["error"]["message"],
+        "Illegal API invocation from an unapproved channel"
+    );
     assert_eq!(
         fixture.proxy.metrics.lock().unwrap().recent[0]
             .account_id
@@ -909,10 +807,10 @@ async fn upstream_channel_rejection_preserves_code_and_request_id() {
 
 #[tokio::test]
 async fn persistence_batches_and_ignores_observations_from_old_logins() {
-    let fixture = Fixture::start(None, None, "").await;
+    let fixture = Fixture::start(None, None).await;
     fixture.configure(&["first"], &[]).await;
     let account = fixture.proxy.find_account("first").unwrap();
-    let path = fixture.proxy.directory.join("gateway-requests.json");
+    let path = fixture.proxy.directory.join("requests.json");
     let credits = json!({"ok":true,"updatedAt":100,"balance":42});
     automation::record_credit(&fixture.proxy, &account, &credits, 100);
     automation::record_credit(
@@ -996,12 +894,12 @@ async fn progressing_stream_can_outlast_read_timeout_and_idle_stream_fails() {
         }),
     );
     let fixture =
-        Fixture::with_read_timeout(Some(upstream), None, "", Duration::from_millis(250)).await;
+        Fixture::with_read_timeout(Some(upstream), None, Duration::from_millis(250)).await;
     fixture.configure(&["first"], &[]).await;
     for case in ["steady", "stalled"] {
         let response = fixture
             .chat(json!({
-                "model":"alias","stream":true,"messages":[{"role":"user","content":case}]
+                "model":"mock-native","stream":true,"messages":[{"role":"user","content":case}]
             }))
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1016,46 +914,70 @@ async fn progressing_stream_can_outlast_read_timeout_and_idle_stream_fails() {
 }
 
 #[tokio::test]
-async fn partial_settings_updates_hot_reload_key_and_survive_restart() {
-    let fixture = Fixture::start(None, None, "original").await;
-    let update = |patch| {
+async fn independently_generated_keys_persist_and_only_gate_standard_api() {
+    let fixture = Fixture::start(None, None).await;
+    let key = &fixture.proxy.api_key;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(key.strip_prefix("sk-").unwrap())
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.proxy.directory.join("api-key")).unwrap(),
+        *key
+    );
+    assert_eq!(
+        Server::new(fixture.proxy.directory.clone())
+            .unwrap()
+            .api_key,
+        *key
+    );
+    let other = tempfile::tempdir().unwrap();
+    assert_ne!(Server::new(other.path().into()).unwrap().api_key, *key);
+
+    let status: Value = fixture
+        .client
+        .get(format!("{}/api/proxy/status", fixture.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["api_key"], *key);
+    assert!(status["accounts"][0].get("access_token").is_none());
+    let url = format!("{}/v1/models", fixture.base);
+    for authorization in [None, Some("Bearer incorrect"), Some("Basic unused")] {
+        let mut request = fixture.client.get(&url);
+        if let Some(header) = authorization {
+            request = request.header(header::AUTHORIZATION, header);
+        }
+        assert_eq!(request.send().await.unwrap().status(), 401);
+    }
+    assert_eq!(
+        fixture
+            .client
+            .get(&url)
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(fixture.models().await["data"], json!([]));
+    assert_eq!(
         fixture
             .client
             .post(format!("{}/api/proxy/settings", fixture.base))
-            .json(&patch)
+            .json(&json!({"api_key":""}))
             .send()
-    };
-    let (key, tuning) = tokio::join!(
-        update(json!({"api_key":"updated"})),
-        update(json!({"read_timeout_seconds":11,"credit_refresh_minutes":25})),
-    );
-    assert_eq!(key.unwrap().status(), StatusCode::OK);
-    assert_eq!(tuning.unwrap().status(), StatusCode::OK);
-    let models = format!("{}/v1/models", fixture.base);
-    for (value, expected) in [("original", 401), ("updated", 200)] {
-        assert_eq!(
-            fixture
-                .client
-                .get(&models)
-                .bearer_auth(value)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            expected
-        );
-    }
-    let restarted = Server::new(fixture.proxy.directory.clone()).unwrap();
-    let state = restarted.settings.lock().unwrap().clone();
-    assert_eq!(state.api_key(), "updated");
-    assert_eq!(state.read_timeout(), 11);
-    assert_eq!(state.credit_refresh_minutes, 25);
-    assert_eq!(
-        update(json!({"api_key":""})).await.unwrap().status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        fixture.client.get(&models).send().await.unwrap().status(),
-        StatusCode::OK
+            .await
+            .unwrap()
+            .status(),
+        404
     );
 }

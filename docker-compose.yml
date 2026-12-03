@@ -6,8 +6,8 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - gateway_data:/app/data
+      - workbuddy_data:/app/data
     stop_grace_period: 30s
 
 volumes:
-  gateway_data:
+  workbuddy_data:

@@ -2,9 +2,7 @@ FROM node:24-bookworm-slim AS web
 WORKDIR /source
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
-COPY index.html tsconfig*.json vite.config.ts ./
-COPY scripts scripts
-COPY public public
+COPY index.html tsconfig.json vite.config.ts ./
 COPY src src
 RUN npm run build
 
@@ -12,25 +10,20 @@ FROM rust:1.100-trixie AS build
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-COPY src-tauri src-tauri
-COPY vendor vendor
-COPY vendor-patched vendor-patched
-COPY scripts/codebuddy-cli-helper.cjs scripts/codebuddy-cli-helper.cjs
 COPY --from=web /source/dist dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/source/target \
-    find crates dist scripts vendor vendor-patched -type f -exec touch {} + \
-    && cargo build --locked --release -p wb-switch-server --bin wb-switch \
-    && install -s target/release/wb-switch /usr/local/bin/wb-switch
+    cargo build --locked --release -p wb-switch-server --bin workbuddy-proxy \
+    && install -s target/release/workbuddy-proxy /usr/local/bin/workbuddy-proxy
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 700 -o 10001 -g 10001 /app/data
-COPY --from=build /usr/local/bin/wb-switch /usr/local/bin/wb-switch
+COPY --from=build /usr/local/bin/workbuddy-proxy /usr/local/bin/workbuddy-proxy
 WORKDIR /app
 USER 10001:10001
-ENV WB_SERVER_MODE=true WB_SWITCH_HOME=/app/data TZ=Asia/Shanghai
+ENV TZ=Asia/Shanghai
 EXPOSE 8080
-HEALTHCHECK --interval=20s --timeout=4s --retries=3 CMD ["wb-switch", "healthcheck"]
-ENTRYPOINT ["wb-switch", "serve"]
+HEALTHCHECK --interval=20s --timeout=4s --retries=3 CMD ["workbuddy-proxy", "healthcheck"]
+ENTRYPOINT ["workbuddy-proxy"]

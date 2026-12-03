@@ -20,21 +20,6 @@ pub async fn chat(
     State(proxy): State<Proxy>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    run(proxy, body, false).await
-}
-
-pub(super) async fn test_model(
-    State(proxy): State<Proxy>,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Result<Response, ApiError> {
-    run(proxy, body, true).await
-}
-
-async fn run(
-    proxy: Proxy,
-    body: Result<Json<Value>, JsonRejection>,
-    verify: bool,
-) -> Result<Response, ApiError> {
     let Json(mut body) = body.map_err(|error| {
         ApiError::new(
             error.status(),
@@ -42,12 +27,6 @@ async fn run(
             "Expected a JSON chat request",
         )
     })?;
-    let test_account = if verify {
-        body.as_object_mut()
-            .and_then(|body| body.remove("account_id"))
-    } else {
-        None
-    };
     let id = body["model"]
         .as_str()
         .filter(|id| !id.trim().is_empty())
@@ -83,27 +62,9 @@ async fn run(
             )
         })?,
     };
-    let upstream_model = proxy
-        .settings
-        .lock()
-        .unwrap()
-        .model_aliases
-        .get(id)
-        .cloned()
-        .unwrap_or_else(|| id.to_owned());
-    let mut request = Request::new(proxy.clone(), id, &upstream_model);
-    body["model"] = json!(upstream_model);
+    let mut request = Request::new(proxy.clone(), id);
     let request_id = request.log.id.parse().unwrap();
-    let mut response = match forward(
-        &proxy,
-        &mut body,
-        streaming,
-        n,
-        test_account.as_ref().and_then(Value::as_str),
-        &mut request,
-    )
-    .await
-    {
+    let mut response = match forward(&proxy, &mut body, streaming, n, &mut request).await {
         Ok(Upstream::Json(mut value)) => {
             protocol::normalize_completion(&mut value);
             request.success().await;
@@ -202,7 +163,6 @@ async fn forward(
     body: &mut Value,
     streaming: bool,
     n: u64,
-    preferred: Option<&str>,
     request: &mut Request,
 ) -> Result<Upstream, ApiError> {
     body["stream"] = json!(true);
@@ -210,7 +170,7 @@ async fn forward(
         body["stream_options"]["include_usage"] = json!(true);
     }
 
-    let response = scheduler::send(proxy, body, preferred, request).await?;
+    let response = scheduler::send(proxy, body, request).await?;
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
@@ -288,7 +248,7 @@ pub(super) struct Request {
 }
 
 impl Request {
-    fn new(proxy: Proxy, model: &str, upstream_model: &str) -> Self {
+    fn new(proxy: Proxy, model: &str) -> Self {
         proxy.active.fetch_add(1, Ordering::Relaxed);
         Self {
             proxy,
@@ -299,7 +259,6 @@ impl Request {
                 at: config::now_ms(),
                 id: Uuid::new_v4().simple().to_string(),
                 model: model.to_owned(),
-                upstream_model: upstream_model.to_owned(),
                 provider: None,
                 account_id: None,
                 status: 499,
@@ -358,7 +317,7 @@ impl Request {
         let Some(id) = &self.log.account_id else {
             return;
         };
-        let model = &self.log.upstream_model;
+        let model = &self.log.model;
         if self
             .proxy
             .observations
@@ -449,11 +408,10 @@ impl Drop for Request {
                 .unwrap()
                 .active -= 1;
         }
-        let settings = self.proxy.settings.lock().unwrap();
         let mut metrics = self.proxy.metrics.lock().unwrap();
         metrics.requests += 1;
         metrics.recent.insert(0, self.log.clone());
-        metrics.recent.truncate(settings.log_limit);
+        metrics.recent.truncate(super::LOG_LIMIT);
         self.proxy.metrics_dirty.store(true, Ordering::Release);
     }
 }

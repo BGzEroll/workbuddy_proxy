@@ -9,14 +9,11 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, enterprise_id_of, envelope_token_error,
-    is_enterprise_account, variant_of,
+    account_display_name, build_auth_headers, enterprise_id_of, is_enterprise_account, variant_of,
 };
 use crate::modules::config::{
-    http_request, is_route_missing, load_checkin_config, now_ms, CHECKIN_API_PREFIX,
-    WORKBUDDY_API_ENDPOINT,
+    http_request, is_route_missing, now_ms, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
-use crate::modules::credit_usage;
 use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
 use crate::modules::variant::WbVariant;
 
@@ -377,11 +374,7 @@ fn is_transport_error(response: &Value) -> bool {
 /// 不会把认证字段拼进返回值。
 pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
     // 加密信封凭据短路：不发空 Bearer，直接给出可读错误（issue #94）。
-    if let Some(err) = envelope_token_error(account) {
-        return json!({"code": -2, "message": err});
-    }
-    let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let mut working_account = ensure_fresh_token(account.clone()).await;
     let mut response = post_with_account(&working_account, url, body.clone()).await;
 
     if is_unauthorized(&response)
@@ -541,8 +534,7 @@ async fn retry_new_response_if_unauthorized(
 /// 统一惰性刷新后并行请求三类新资源接口；若任一路返回未授权，只刷新一次，
 /// 然后仅重试该分支，避免三个 future 同时刷新并覆盖账号库中的 token。
 async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
-    let config = load_checkin_config();
-    let working_account = ensure_fresh_token(account.clone(), &config).await;
+    let working_account = ensure_fresh_token(account.clone()).await;
     // 路径候选按档位生成（国际版先 /billing/meter/... 再回落 /v2/billing/meter/...）。
     let variant = variant_of(&working_account);
     let summary_paths = variant.billing_paths(RESOURCE_SUMMARY_PATH);
@@ -732,15 +724,6 @@ fn credit_result(account: &Value, resources: Vec<Value>, now: i64) -> Value {
         .sum();
     let account_id = account.get("id").cloned().unwrap_or(Value::Null);
     let account_name = account_display_name(account);
-    if let Some(account_id) = account_id.as_str() {
-        let _ = credit_usage::record_snapshot(
-            account_id,
-            &account_name,
-            total_capacity,
-            total_remaining,
-            variant_of(account),
-        );
-    }
 
     json!({
         "ok": true,
@@ -768,17 +751,6 @@ fn uses_three_endpoint_query(variant: WbVariant) -> bool {
 
 /// 查询单账号的积分资源及到期时间。
 pub async fn get_credit_expiry(account: &Value) -> Value {
-    // 加密信封凭据短路：明文解不出来，任何请求都只会发出空 Bearer 并换回网关 401。
-    // 本入口同时覆盖新三路接口与旧接口回退两条取数链路，不再空跑请求。
-    if let Some(error) = envelope_token_error(account) {
-        return json!({
-            "ok": false,
-            "accountId": account.get("id").cloned().unwrap_or(Value::Null),
-            "accountName": account_display_name(account),
-            "error": error,
-        });
-    }
-
     let now = now_ms();
 
     // 企业版分流（issue #167）：企业配额不在个人版资源接口里。必须放在 cn/ai
@@ -834,8 +806,7 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 /// 不能复用「三路已刷新账号」的前提——国际版不经过 `fetch_new_resource_responses`，
 /// 必须自己完成惰性刷新与 401 后最多一次的 token 刷新。
 async fn fetch_legacy_credit(account: &Value, now: i64) -> Value {
-    let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let mut working_account = ensure_fresh_token(account.clone()).await;
     let mut response = fetch_legacy_user_resource(&working_account).await;
     if is_unauthorized(&response)
         && !working_account
@@ -1017,35 +988,6 @@ mod tests {
 
     /// 回归 issue #94：信封凭据在 authenticated_post 入口短路，不发空 Bearer，
     /// 也不会进入刷新重试链路。
-    #[tokio::test]
-    async fn envelope_credentials_short_circuit_before_request() {
-        let account = json!({
-            "id": "envelope-only",
-            "access_token": {"$wbEncrypted": true, "envelope": "…"},
-            "refresh_token": {"$wbEncrypted": true, "envelope": "…"},
-        });
-        let resp = authenticated_post(&account, "https://example.invalid/api", json!({})).await;
-        assert_eq!(resp["code"], -2);
-        let msg = resp["message"].as_str().expect("message 应为字符串");
-        assert!(msg.contains("信封"), "错误文案应可读：{msg}");
-    }
-
-    /// 回归 issue #94 遗留：积分查询入口（新三路接口与旧接口回退的唯一入口）
-    /// 也要对加密信封凭据短路，不能空跑请求后回显网关 401 文案。
-    #[tokio::test]
-    async fn envelope_credentials_short_circuit_in_credit_query() {
-        let account = json!({
-            "id": "envelope-only",
-            "access_token": {"$wbEncrypted": true, "envelope": "…"},
-            "refresh_token": {"$wbEncrypted": true, "envelope": "…"},
-        });
-        let resp = get_credit_expiry(&account).await;
-        assert_eq!(resp["ok"], false);
-        assert_eq!(resp["accountId"], "envelope-only");
-        let msg = resp["error"].as_str().expect("error 应为字符串");
-        assert!(msg.contains("信封"), "错误文案应可读：{msg}");
-    }
-
     #[test]
     fn parses_cockpit_resource_shape_and_marks_expiry() {
         let now = 1_800_000_000_000_i64;

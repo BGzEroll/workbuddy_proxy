@@ -1,23 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::time::{Duration, Instant};
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
 use futures_util::{future::join_all, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
-use wb_switch_core::modules::{account, checkin, config, credits, refresh, variant::WbVariant};
+use wb_switch_core::modules::{account, checkin, config, credits, refresh};
 
-use super::{discovery, scheduler, AccountObservation, Proxy};
+use super::{discovery, scheduler, Proxy};
 
 #[derive(Default)]
 pub(super) struct CreditState {
@@ -43,107 +37,52 @@ pub(super) fn spawn(proxy: Proxy) -> [JoinHandle<()>; 4] {
 }
 
 async fn run_checkins(proxy: Proxy, wake: Arc<Notify>) {
-    if let Err(error) = config::compact_checkin_logs() {
-        eprintln!("[签到] 历史日志整理失败: {error}");
-    }
-    // Startup runs immediately. Later cycles use the existing time window scheduler.
+    let mut startup = true;
     loop {
-        update_checkins(&proxy).await;
+        update_checkins(&proxy, startup).await;
+        startup = false;
         tokio::select! {
-            _ = tokio::time::sleep(checkin::next_cycle_delay()) => {},
-            _ = crate::api::CHECKIN_CONFIG_CHANGED.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {},
             _ = wake.notified() => {},
         }
     }
 }
 
-async fn update_checkins(proxy: &Proxy) {
+async fn update_checkins(proxy: &Proxy, startup: bool) {
     let today = checkin::date_str(None);
-    let logs = config::load_checkin_logs();
-    let attempted = Mutex::new(HashSet::new());
-    let known = |account: &Value| {
-        let Some(id) = account["id"].as_str() else {
-            return false;
-        };
-        (account["loginId"].is_null() && checkin::checked_in_on(&logs, id, &today))
-            || proxy
-                .observations
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_some_and(|view| {
-                    view.login == account["loginId"]
-                        && view
-                            .checkin
-                            .as_ref()
-                            .is_some_and(|(day, signed)| day == &today && *signed)
-                })
-    };
-    checkin::run_checkin_cycle_for(
-        |account| {
-            scheduler::can_authenticate(account)
-                && !known(account)
-                && !account["id"].as_str().is_some_and(|id| {
-                    proxy
-                        .observations
-                        .lock()
-                        .unwrap()
-                        .get(id)
-                        .is_some_and(|entry| {
-                            entry.login == account["loginId"]
-                                && entry
-                                    .checkin_error
+    let accounts = proxy.accounts();
+    let due: Vec<_> = {
+        let observations = proxy.observations.lock().unwrap();
+        accounts
+            .iter()
+            .filter(|account| {
+                account::variant_of(account).supports_checkin()
+                    && scheduler::can_authenticate(account)
+                    && (startup
+                        || !observations
+                            .get(account["id"].as_str().unwrap())
+                            .filter(|entry| entry.login == account["loginId"])
+                            .is_some_and(|entry| {
+                                entry
+                                    .checkin
                                     .as_ref()
-                                    .is_some_and(|(at, _)| config::now_ms() - at < 300_000)
-                        })
-                })
-        },
-        |account, result| {
-            if let Some(id) = account["id"].as_str() {
-                attempted.lock().unwrap().insert(id.to_owned());
-                record_checkin(proxy, account, &today, result);
-            }
-        },
-    )
+                                    .is_some_and(|(day, signed)| day == &today && *signed)
+                                    || entry
+                                        .checkin_error
+                                        .as_ref()
+                                        .is_some_and(|(at, _)| config::now_ms() - at < 300_000)
+                            }))
+            })
+            .collect()
+    };
+    join_all(due.into_iter().map(|account| {
+        let today = &today;
+        async move {
+            let result = checkin::checkin_account(account).await;
+            record_checkin(proxy, account, today, &result);
+        }
+    }))
     .await;
-
-    // Display status even when signing is disabled or outside the window.
-    let attempted = attempted.into_inner().unwrap();
-    for account in proxy.accounts() {
-        if !account::variant_of(&account).supports_checkin()
-            || !scheduler::can_authenticate(&account)
-            || known(&account)
-            || account["id"]
-                .as_str()
-                .is_none_or(|id| attempted.contains(id))
-        {
-            continue;
-        }
-        let observed = |entry: &AccountObservation| {
-            entry.login == account["loginId"]
-                && (entry.checkin.as_ref().is_some_and(|(day, _)| {
-                    day == &today
-                        && entry
-                            .checkin_at
-                            .is_some_and(|at| config::now_ms() - at < 1_800_000)
-                }) || entry
-                    .checkin_error
-                    .as_ref()
-                    .is_some_and(|(at, _)| config::now_ms() - at < 300_000))
-        };
-        if proxy
-            .observations
-            .lock()
-            .unwrap()
-            .get(account["id"].as_str().unwrap())
-            .is_some_and(observed)
-        {
-            continue;
-        }
-        let account = refresh::ensure_fresh_token(account, &config::load_checkin_config()).await;
-        let result = checkin::get_checkin_status(&account).await;
-        record_checkin(proxy, &account, &today, &result);
-    }
 }
 
 fn record_checkin(proxy: &Proxy, account: &Value, today: &str, result: &Value) {
@@ -184,15 +123,10 @@ fn record_checkin(proxy: &Proxy, account: &Value, today: &str, result: &Value) {
 async fn run_keepalive(proxy: Proxy) {
     loop {
         let today = checkin::date_str(None);
-        let cfg = config::load_checkin_config();
-        let days = cfg["keepalive_days"].as_i64().unwrap_or(0);
         let accounts = proxy.accounts().into_iter().filter(|account| {
-            scheduler::can_authenticate(account)
-                && account::get_str(account, "refresh_token").is_some()
+            refresh::can_refresh(account)
                 && (refresh::expires_soon(account, 60 * 60 * 1000)
-                    || (!maintained_today(account, &today)
-                        && (days <= 0
-                            || refresh::expires_soon(account, days.saturating_mul(86_400_000)))))
+                    || !maintained_today(account, &today))
         });
         join_all(accounts.map(refresh::refresh_account_token)).await;
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -219,14 +153,11 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
     let mut running = HashSet::new();
     let mut pending = FuturesUnordered::new();
     let mut catalog_attempts = HashMap::<String, (Value, tokio::time::Instant)>::new();
-    let mut interval = Duration::ZERO;
+    let interval = Duration::from_secs(30 * 60);
     let mut next_tick = tokio::time::Instant::now();
     loop {
-        let configured =
-            Duration::from_secs(proxy.settings.lock().unwrap().credit_refresh_minutes * 60);
         let now = tokio::time::Instant::now();
-        if configured != interval || now >= next_tick {
-            interval = configured;
+        if now >= next_tick {
             next_tick = now + interval;
         }
         let accounts = proxy.accounts();
@@ -271,7 +202,7 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
                             query_credit(proxy, &account, interval, fetch_credit).await;
                         }
                         Maintenance::Catalog => {
-                            let _ = discovery::discover(proxy, &account, true).await;
+                            let _ = discovery::discover(proxy, &account).await;
                         }
                     }
                     (key, account["loginId"].clone())
@@ -390,56 +321,6 @@ pub(super) fn record_credit(proxy: &Proxy, account: &Value, result: &Value, chec
         }
         true
     });
-}
-
-pub(super) async fn refresh_credit(
-    State(proxy): State<Proxy>,
-    Json(body): Json<Value>,
-) -> Response {
-    let id = body["accountId"].as_str().unwrap_or("");
-    let Some(account) = proxy.find_account(id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "账号不存在"}))).into_response();
-    };
-    Json(
-        query_credit(
-            &proxy,
-            &account,
-            Duration::from_secs(5),
-            fetch_upstream_credit,
-        )
-        .await,
-    )
-    .into_response()
-}
-
-pub(super) async fn manual_checkin(
-    State(proxy): State<Proxy>,
-    Json(body): Json<Value>,
-) -> Response {
-    let id = body["accountId"].as_str().unwrap_or("");
-    let Some(account) = proxy.find_account(id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "账号不存在"}))).into_response();
-    };
-    let result = checkin::checkin_account(&account).await;
-    record_checkin(&proxy, &account, &checkin::date_str(None), &result);
-    Json(result).into_response()
-}
-
-pub(super) async fn manual_checkin_all(
-    State(proxy): State<Proxy>,
-    body: Option<Json<Value>>,
-) -> Json<Value> {
-    let body = body.map_or(Value::Null, |Json(value)| value);
-    let variant = body["variant"]
-        .as_str()
-        .map(|name| WbVariant::parse(Some(name)));
-    let respect_window = body["respectWindow"] == true;
-    Json(
-        checkin::run_checkin_all_with(variant, respect_window, |account, result| {
-            record_checkin(&proxy, account, &checkin::date_str(None), result);
-        })
-        .await,
-    )
 }
 
 #[cfg(test)]

@@ -235,17 +235,11 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "refresh_token": data.get("refreshToken").and_then(|v| v.as_str())
             .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
             .map(|s| s.to_string()),
-        "token_type": data.get("tokenType").and_then(|v| v.as_str())
-            .or_else(|| data.get("token_type").and_then(|v| v.as_str()))
-            .unwrap_or("Bearer")
-            .to_string(),
         "domain": domain.to_string(),
         // 档位随登录来源写入：后续切换/刷新/积分/签到都以它为准。
         "variant": variant.as_str(),
         "expiresAt": expires_at,
         "refreshExpiresAt": refresh_expires_at,
-        "auth_raw": data,
-        "profile_raw": acc_data,
         "createdAt": now_ms(),
     });
 

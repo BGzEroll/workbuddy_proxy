@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
@@ -25,21 +25,6 @@ pub(super) fn snapshot(proxy: &Proxy, account: &Value) -> Option<Catalog> {
         .clone()
 }
 
-pub(super) async fn catalogs(State(proxy): State<Proxy>) -> Json<HashMap<String, Catalog>> {
-    Json(
-        proxy
-            .accounts()
-            .iter()
-            .filter_map(|account| {
-                Some((
-                    account["id"].as_str()?.to_owned(),
-                    snapshot(&proxy, account)?,
-                ))
-            })
-            .collect(),
-    )
-}
-
 pub(super) async fn models(
     State(proxy): State<Proxy>,
     Json(body): Json<Value>,
@@ -49,20 +34,7 @@ pub(super) async fn models(
         .find_account(id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "account_not_found", "账号不存在"))?;
     let provider = account::variant_of(&account);
-    let existing = snapshot(&proxy, &account);
-    if body["refresh"] != true {
-        if let Some(catalog) = existing {
-            return Ok(Json(json!({
-                "provider": provider, "models": catalog.models, "fetched_at": catalog.fetched_at,
-            })));
-        }
-    }
-    if body["cached_only"] == true {
-        return Ok(Json(
-            json!({"provider": provider, "models": [], "fetched_at": null}),
-        ));
-    }
-    let (catalog, refresh_error) = match discover(&proxy, &account, body["refresh"] == true).await {
+    let (catalog, refresh_error) = match discover(&proxy, &account).await {
         Ok(catalog) => (catalog, None),
         Err(error) => {
             let Some(catalog) = proxy
@@ -81,11 +53,18 @@ pub(super) async fn models(
     })))
 }
 
-pub(super) async fn discover(
-    proxy: &Proxy,
-    previous: &Value,
-    refresh_catalog: bool,
-) -> Result<Catalog, ApiError> {
+pub(super) async fn discover(proxy: &Proxy, previous: &Value) -> Result<Catalog, ApiError> {
+    let result = fetch(proxy, previous).await;
+    if let Err(error) = &result {
+        proxy.observe_account(previous, |entry| {
+            entry.catalog_error = Some((config::now_ms(), error.message.clone()));
+            true
+        });
+    }
+    result
+}
+
+async fn fetch(proxy: &Proxy, previous: &Value) -> Result<Catalog, ApiError> {
     let id = previous["id"].as_str().unwrap();
     let requested_at = config::now_ms();
     let slot = proxy
@@ -101,7 +80,7 @@ pub(super) async fn discover(
         .filter(|current| current["loginId"] == previous["loginId"])
         .ok_or_else(account_changed)?;
     if let Some(catalog) = snapshot(proxy, &account) {
-        if !refresh_catalog || catalog.fetched_at >= requested_at {
+        if catalog.fetched_at >= requested_at {
             return Ok(catalog);
         }
     }
@@ -112,8 +91,7 @@ pub(super) async fn discover(
             "账号需要重新登录",
         ));
     }
-    let current =
-        refresh::ensure_fresh_token(account.clone(), &config::load_checkin_config()).await;
+    let current = refresh::ensure_fresh_token(account.clone()).await;
     if current["loginId"] != account["loginId"] {
         return Err(account_changed());
     }
@@ -136,7 +114,7 @@ pub(super) async fn discover(
     let mut paths = paths.iter().peekable();
     while let Some(path) = paths.next() {
         let mut request = proxy
-            .client()
+            .client
             .get(format!("{base}{path}"))
             .timeout(Duration::from_secs(30));
         for (name, value) in account::build_auth_headers(&current) {
@@ -169,6 +147,7 @@ pub(super) async fn discover(
         };
         if !proxy.observe_account(&account, |entry| {
             entry.catalog = Some(catalog.clone());
+            entry.catalog_error = None;
             true
         }) {
             return Err(account_changed());
@@ -205,6 +184,7 @@ fn parse(body: &Value) -> Option<Vec<Value>> {
                 };
                 Some(json!({
                     "id": id,
+                    "created": model["created"].as_i64(),
                     "name": display(&["name", "displayName"]),
                     "description": display(&["descriptionZh", "description", "descriptionEn"]),
                     "context_length": model["maxInputTokens"].as_u64(),
