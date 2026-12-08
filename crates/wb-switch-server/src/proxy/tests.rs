@@ -351,7 +351,7 @@ async fn workbuddy_cache_usage_and_session_survive_forwarding() {
 }
 
 #[tokio::test]
-async fn upstream_limits_and_denials_do_not_switch_accounts() {
+async fn upstream_errors_are_not_replayed_and_later_requests_avoid_rejected_credentials() {
     let tokens = Arc::new(Mutex::new(Vec::new()));
     let upstream = Router::new().route(
         "/v2/chat/completions",
@@ -384,7 +384,16 @@ async fn upstream_limits_and_denials_do_not_switch_accounts() {
         assert_eq!(response.status().as_u16(), code);
         assert_eq!(response.headers()[header::RETRY_AFTER], "10");
     }
-    assert_eq!(*tokens.lock().unwrap(), vec!["Bearer first-test-token"; 5]);
+    assert_eq!(
+        *tokens.lock().unwrap(),
+        [
+            "Bearer first-test-token",
+            "Bearer first-test-token",
+            "Bearer second-test-token",
+            "Bearer second-test-token",
+            "Bearer second-test-token",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -531,7 +540,7 @@ async fn upstream_decides_unlisted_model_ids_with_an_empty_directory() {
 }
 
 #[tokio::test]
-async fn shared_model_always_uses_global_order() {
+async fn shared_model_prefers_configured_region_and_skips_paused_accounts() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let upstream = Router::new().route(
         "/v2/chat/completions",
@@ -1033,4 +1042,158 @@ async fn independently_generated_keys_persist_and_only_gate_standard_api() {
             .status(),
         404
     );
+}
+
+#[tokio::test]
+async fn model_api_routes_to_its_source_and_ignores_stale_login_evidence() {
+    let upstream = Router::new().route(
+        "/v2/chat/completions",
+        post(|headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer ai-test-token");
+            response_stream(chunks())
+        }),
+    );
+    let fixture = Fixture::start(Some(upstream), None).await;
+    fixture.configure(&["first", "overseas"], &[]).await;
+    let overseas = fixture.proxy.find_account("overseas").unwrap();
+    let model = "deepseek-v4.1-flash-sg";
+    fixture.proxy.observe_account(&overseas, |o| {
+        o.catalog = Some(discovery::Catalog {
+            fetched_at: 1,
+            models: vec![json!({"id":model})],
+        });
+        true
+    });
+    let body = json!({"model":model, "messages":[{"role":"user","content":"hello"}]});
+    assert!(fixture.models().await["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["id"] == model));
+    assert_eq!(fixture.chat(body).await.status(), StatusCode::OK);
+    fixture.proxy.observe_account(&overseas, |o| {
+        o.tests.insert(model.into(), ("denied".into(), 2));
+        true
+    });
+    assert!(fixture.models().await["data"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let mut accounts = fixture.proxy.accounts();
+    accounts.iter_mut().find(|v| v["id"] == "overseas").unwrap()["loginId"] = json!("new-login");
+    write_state(&fixture.proxy.directory.join("accounts.json"), &accounts).unwrap();
+    assert!(fixture.models().await["data"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn domestic_sessions_spread_stick_and_follow_balance_and_pause_changes() {
+    let upstream = Router::new().route("/v2/chat/completions", post(|headers: HeaderMap| async move {
+        let id=match headers[header::AUTHORIZATION].to_str().unwrap() {
+            "Bearer first-test-token" => "first",
+            "Bearer second-test-token" => "second",
+            _=> panic!("unexpected account"),
+        };
+        Json(json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":id}}]}))
+    }));
+    let f = Fixture::start(Some(upstream), None).await;
+    f.configure(&["first", "second"], &[]).await;
+    for id in ["first", "second"] {
+        let a = f.proxy.find_account(id).unwrap();
+        f.proxy.observe_account(&a, |o| {
+            o.catalog = Some(discovery::Catalog {
+                fetched_at: 0,
+                models: vec![json!({"id":"hy4flash"})],
+            });
+            true
+        });
+    }
+    let chat = |body: Value| async {
+        let v: Value = f.chat(body).await.json().await.unwrap();
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut samples = HashMap::new();
+    for i in 0..16 {
+        let body =
+            json!({"model":"hy4flash","messages":[{"role":"user","content":format!("task {i}")}]});
+        let id = chat(body.clone()).await;
+        samples.insert(id, body);
+    }
+    assert_eq!(samples.len(), 2);
+    let body = samples["first"].clone();
+    let mut followup = body.clone();
+    followup["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":"ok"}),
+        json!({"role":"user","content":"continue"}),
+    ]);
+    assert_eq!(chat(followup.clone()).await, "first");
+    let first = f.proxy.find_account("first").unwrap();
+    automation::record_credit(
+        &f.proxy,
+        &first,
+        &json!({"ok":true,"totalRemaining":0,"updatedAt":1}),
+        1,
+    );
+    assert_eq!(chat(followup.clone()).await, "second");
+    automation::record_credit(
+        &f.proxy,
+        &first,
+        &json!({"ok":true,"totalRemaining":12,"updatedAt":2}),
+        2,
+    );
+    assert_eq!(chat(followup.clone()).await, "first");
+    f.edit("first", json!({"pause":true})).await;
+    assert_eq!(chat(followup.clone()).await, "second");
+    f.edit("first", json!({"pause":false})).await;
+    f.proxy.flush().await;
+    let restarted = Arc::new(Server::new(f.proxy.directory.clone()).unwrap());
+    assert_eq!(
+        scheduler::candidates(&restarted, &HeaderMap::new(), &followup).unwrap()[0]["id"],
+        "first"
+    );
+}
+
+#[tokio::test]
+async fn independent_requests_recover_after_quota_or_credential_changes() {
+    let f = Fixture::start(None, None).await;
+    f.configure(&["first", "second"], &[]).await;
+    let body = json!({"model":"unknown","messages":[]});
+    let selected =
+        || scheduler::candidates(&f.proxy, &HeaderMap::new(), &body).unwrap()[0]["id"].clone();
+    let first = f.proxy.find_account("first").unwrap();
+    let now = config::now_ms();
+    f.proxy.account_runtime.lock().unwrap().insert(
+        "first".to_string(),
+        AccountRuntime {
+            login: first["loginId"].clone(),
+            last_error: Some("insufficient_quota"),
+            error_at: Some(now),
+            ..Default::default()
+        },
+    );
+    assert_eq!(selected(), "second");
+    automation::record_credit(
+        &f.proxy,
+        &first,
+        &json!({"ok":true,"totalRemaining":10,"updatedAt":now+1}),
+        now + 1,
+    );
+    assert_eq!(selected(), "first");
+    f.proxy
+        .account_runtime
+        .lock()
+        .unwrap()
+        .get_mut("first")
+        .unwrap()
+        .last_error = Some("authentication_error");
+    assert_eq!(selected(), "second");
+    let mut accounts = f.proxy.accounts();
+    accounts[0]["refreshedAt"] = json!(now);
+    write_state(&f.proxy.directory.join("accounts.json"), &accounts).unwrap();
+    assert_eq!(selected(), "first");
 }

@@ -135,10 +135,15 @@ fn record_checkin(proxy: &Proxy, account: &Value, today: &str, result: &Value) {
 async fn run_keepalive(proxy: Proxy) {
     loop {
         let today = checkin::date_str(None);
+        let runtime = proxy.account_runtime.lock().unwrap().clone();
         let accounts = proxy.accounts().into_iter().filter(|account| {
             refresh::can_refresh(account)
                 && (refresh::expires_soon(account, 60 * 60 * 1000)
-                    || !maintained_today(account, &today))
+                    || !maintained_today(account, &today)
+                    || account["id"]
+                        .as_str()
+                        .and_then(|id| runtime.get(id))
+                        .is_some_and(|r| r.rejected_credentials(account)))
         });
         join_all(accounts.map(refresh::refresh_account_token)).await;
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -172,12 +177,11 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
         if now >= next_tick {
             next_tick = now + interval;
         }
-        let accounts = proxy.accounts();
+        let accounts = maintenance_accounts(&proxy);
         let ids: HashSet<_> = accounts
             .iter()
             .filter_map(|entry| entry["id"].as_str())
             .collect();
-        clean_removed(&proxy, &ids);
         catalog_attempts.retain(|id, _| ids.contains(id.as_str()));
         let logins: HashMap<_, _> = accounts
             .iter()
@@ -262,6 +266,22 @@ async fn run_account_updates<F: std::future::Future<Output = Value> + Send>(
             }
         }
     }
+}
+
+fn maintenance_accounts(proxy: &Proxy) -> Vec<Value> {
+    account::inspect_stored_accounts(&proxy.directory.join("accounts.json"), |accounts| {
+        let ids = accounts
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        clean_removed(proxy, &ids);
+    })
+    .unwrap_or_else(|err| {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("账号库读取失败: {err}");
+        }
+        Vec::new()
+    })
 }
 
 fn clean_removed(proxy: &Proxy, ids: &HashSet<&str>) {
@@ -415,6 +435,38 @@ pub(super) fn record_credit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn maintenance_prunes_only_after_reading_a_valid_saved_account_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Arc::new(super::super::Server::new(dir.path().into()).unwrap());
+        let path = dir.path().join("accounts.json");
+        let account = json!({"id":"kept", "loginId":"test"});
+        super::super::write_state(&path, &[&account]).unwrap();
+        assert!(record_credit(
+            &proxy,
+            &account,
+            &json!({"ok":true,"totalRemaining":12}),
+            1
+        ));
+        proxy.flush().await;
+        let saved = dir.path().join("account-observations.json");
+        let read_saved = || super::super::read_state::<Value>(&saved).unwrap();
+        let previous = read_saved();
+        assert_eq!(previous["kept"]["credit"]["totalRemaining"], 12);
+        std::fs::write(&path, b"[").unwrap();
+        assert!(maintenance_accounts(&proxy).is_empty());
+        assert!(proxy.api_accounts().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(maintenance_accounts(&proxy).is_empty());
+        proxy.flush().await;
+        assert_eq!(read_saved(), previous);
+        assert!(proxy.observations.lock().unwrap().contains_key("kept"));
+        super::super::write_state(&path, &json!([])).unwrap();
+        assert!(maintenance_accounts(&proxy).is_empty());
+        proxy.flush().await;
+        assert_eq!(read_saved(), json!({}));
+    }
 
     #[tokio::test]
     async fn manual_refresh_bypasses_completed_cache_and_joins_in_flight_query() {

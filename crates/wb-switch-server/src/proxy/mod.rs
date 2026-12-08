@@ -82,7 +82,16 @@ struct AccountRuntime {
     active: usize,
     last_error: Option<&'static str>,
     error_at: Option<i64>,
+    credential_refreshed_at: Option<i64>,
     login: Value,
+}
+
+impl AccountRuntime {
+    fn rejected_credentials(&self, account: &Value) -> bool {
+        self.last_error == Some("authentication_error")
+            && self.login == account["loginId"]
+            && self.credential_refreshed_at == account["refreshedAt"].as_i64()
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -173,6 +182,17 @@ impl Server {
         account::load_accounts_at(&self.directory.join("accounts.json"))
     }
 
+    fn api_accounts(&self) -> Result<Vec<Value>, ApiError> {
+        account::read_accounts(&self.directory.join("accounts.json")).map_err(|err| {
+            eprintln!("账号库读取失败: {err}");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                "账号库读取失败",
+            )
+        })
+    }
+
     fn find_account(&self, id: &str) -> Option<Value> {
         account::find_account_at(&self.directory.join("accounts.json"), id)
     }
@@ -257,6 +277,13 @@ fn listed_models(
         if let Some(catalog) = &entry.catalog {
             for model in &catalog.models {
                 let id = model["id"].as_str().unwrap();
+                if entry
+                    .tests
+                    .get(id)
+                    .is_some_and(|(outcome, _)| outcome == "denied")
+                {
+                    continue;
+                }
                 let created = model["created"].as_i64().unwrap_or(0);
                 let known = models.entry(id.to_owned()).or_insert(0);
                 if *known == 0 {
@@ -510,14 +537,14 @@ async fn require_key(
     Ok(next.run(request).await)
 }
 
-async fn models(State(proxy): State<Proxy>) -> Json<Value> {
-    let accounts = proxy.accounts();
+async fn models(State(proxy): State<Proxy>) -> Result<Json<Value>, ApiError> {
+    let accounts = proxy.api_accounts()?;
     let models = listed_models(&accounts, &proxy.observations.lock().unwrap());
     let data: Vec<_> = models
         .iter()
         .map(|(id, created)| json!({"id": id, "created": created, "object": "model", "owned_by": "workbuddy"}))
         .collect();
-    Json(json!({"object": "list", "data": data}))
+    Ok(Json(json!({"object": "list", "data": data})))
 }
 
 #[derive(Deserialize)]
@@ -525,8 +552,11 @@ struct StatusQuery {
     recent: Option<bool>,
 }
 
-async fn status(State(proxy): State<Proxy>, Query(query): Query<StatusQuery>) -> Json<Value> {
-    let accounts = proxy.accounts();
+async fn status(
+    State(proxy): State<Proxy>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let accounts = proxy.api_accounts()?;
     let today = checkin::date_str(None);
     let runtime = proxy.account_runtime.lock().unwrap().clone();
     let recent = query
@@ -589,7 +619,7 @@ async fn status(State(proxy): State<Proxy>, Query(query): Query<StatusQuery>) ->
     if let Some(recent) = recent {
         value["recent"] = json!(recent);
     }
-    Json(value)
+    Ok(Json(value))
 }
 
 async fn edit_account(

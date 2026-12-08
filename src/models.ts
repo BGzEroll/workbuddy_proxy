@@ -62,7 +62,7 @@ export function modelRows(accounts: Account[]): ModelRow[] {
       row.sources.push({
         name: account.note || account.name,
         catalog: Boolean(model),
-        available: !account.paused && state !== 'needs_login',
+        available: !account.paused && state !== 'needs_login' && model_tests?.[id]?.[0] !== 'denied',
         result: model_tests?.[id]?.[0],
       })
       rows.set(key, row)

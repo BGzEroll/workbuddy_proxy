@@ -52,7 +52,7 @@ docker run -d --name workbuddy-proxy-dev -p 8080:8080 \
 
 ```bash
 DOCKERHUB_USER=bgzerol
-VERSION=0.1.64
+VERSION=0.1.65
 IMAGE="${DOCKERHUB_USER}/workbuddy-proxy"
 
 docker login --username "$DOCKERHUB_USER"
@@ -77,6 +77,6 @@ curl "$BASE_URL/chat/completions" \
   -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
-账号顺序决定请求优先级。暂停推理的账号仍会接受自动维护。模型列表由上游目录与真实调用记录生成，也可以直接请求未列出的真实模型 ID。
+登录多个账号后，客户端只需一个 Base URL 和 API Key。代理优先选择有对应模型的账号，在条件相同的同地区账号之间按会话分配，多轮对话尽量复用同一账号。账号顺序决定同等条件下的优先地区。暂停推理的账号仍会接受自动维护，未列出的模型 ID 也可直接请求。
 
 [运行机制与协议边界](docs/gateway.md)

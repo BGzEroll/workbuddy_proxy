@@ -35,3 +35,8 @@ test('includes real successful calls without catalog and no denied-only model', 
   expect(rows.map(row => row.id)).toEqual(['direct'])
   expect(rows[0].sources[0]).toMatchObject({ catalog: false, result: 'verified' })
 })
+
+test('shows a listed model with a denied account as unavailable on that account', () => {
+  const rows = modelRows([account('A', 'cn', { fetched_at: 1, models: [{ id: 'restricted' }] }, { restricted: ['denied', 2] })])
+  expect(rows[0].sources[0]).toMatchObject({ available: false, result: 'denied', catalog: true })
+})

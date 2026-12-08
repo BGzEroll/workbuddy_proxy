@@ -282,7 +282,7 @@ impl Request {
         let id = account["id"].as_str().unwrap();
         self.login = account["loginId"].clone();
         self.log.provider = Some(account::variant_of(account));
-        self.account = json!({"id":id,"loginId":self.login,"variant":self.log.provider});
+        self.account = json!({"id":id,"loginId":self.login,"variant":self.log.provider,"refreshedAt":account["refreshedAt"]});
         let mut runtime = self.proxy.account_runtime.lock().unwrap();
         if let Some(previous) = self.log.account_id.replace(id.to_owned()) {
             runtime.get_mut(&previous).unwrap().active -= 1;
@@ -405,6 +405,7 @@ impl Request {
                 .filter(|entry| entry.login == self.login)
             {
                 entry.last_error = error;
+                entry.credential_refreshed_at = self.account["refreshedAt"].as_i64();
                 entry.error_at = error.map(|_| config::now_ms());
             }
         }

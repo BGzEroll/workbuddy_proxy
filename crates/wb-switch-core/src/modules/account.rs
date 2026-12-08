@@ -8,15 +8,30 @@ use std::sync::Mutex;
 use crate::modules::config::{accounts_file, atomic_write};
 use crate::modules::variant::WbVariant;
 
-fn read_accounts(path: &Path) -> std::io::Result<Vec<Value>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+fn stored_accounts(path: &Path) -> std::io::Result<Vec<Value>> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+pub fn read_accounts(path: &Path) -> std::io::Result<Vec<Value>> {
+    match stored_accounts(path) {
+        Ok(accounts) => Ok(accounts),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error),
     }
 }
 
 static ACCOUNT_WRITES: Mutex<()> = Mutex::new(());
+
+/// Reconcile derived state against a saved snapshot while logins and edits are serialized.
+pub fn inspect_stored_accounts(
+    path: &Path,
+    inspect: impl FnOnce(&[Value]),
+) -> std::io::Result<Vec<Value>> {
+    let _guard = ACCOUNT_WRITES.lock().unwrap();
+    let accounts = stored_accounts(path)?;
+    inspect(&accounts);
+    Ok(accounts)
+}
 
 /// Wake background jobs when a login or deletion is saved.
 pub static LOGIN_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
