@@ -12,7 +12,9 @@ pub const OAUTH_TIMEOUT_SECONDS: i64 = 600;
 pub const CHECKIN_API_PREFIX: &str = "/v2/billing/meter";
 
 pub fn store_dir() -> PathBuf {
-    PathBuf::from("/app/data")
+    std::env::var_os("WB_SWITCH_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/app/data"))
 }
 
 pub fn accounts_file() -> PathBuf {

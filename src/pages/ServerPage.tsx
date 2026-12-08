@@ -1,16 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { modelRows, region, type Account, type Variant } from '../models'
+import { cacheSummary, type RequestEntry } from '../requestUsage'
 import { startStatusPolling } from '../statusPolling'
 
 type Page = 'api' | 'accounts' | 'logs'
-type Entry = {
-  at: number; id: string; model: string; provider: Variant | null; account_id: string | null
-  status: number; input_tokens: number | null; output_tokens: number | null
-  cached_tokens: number | null; first_token_ms: number | null; elapsed_ms: number; error: string | null
-}
 type Status = {
   uptime_seconds: number; api_key: string; accounts: Account[]; available_accounts: number
-  active_requests: number; recent: Entry[]
+  active_requests: number; recent?: RequestEntry[]
 }
 type Login = { loginId: string; verificationUri: string }
 type Receipt = { ts: number; accountId: string; email: string; result: string; error?: string }
@@ -95,6 +91,44 @@ function Models({ accounts }: { accounts: Account[] }) {
   </section>
 }
 
+function RequestLogs({ rows, accountNames, offline }: { rows?: RequestEntry[]; accountNames: Map<string, string>; offline: boolean }) {
+  const [model, setModel] = useState('')
+  const entries = rows ?? []
+  const models = [...new Set(entries.map(row => row.model))].sort()
+  const visible = model ? entries.filter(row => row.model === model) : entries
+  const { hits, reported, tokenRate } = cacheSummary(visible)
+  return <section className="panel">
+    <div className="section-heading log-filter">
+      <h2>最近请求 <small>{visible.length} 条</small></h2>
+      <select aria-label="按模型筛选请求" value={model} onChange={event => setModel(event.target.value)}>
+        <option value="">全部模型</option>
+        {model && !models.includes(model) && <option>{model}</option>}
+        {models.map(id => <option key={id}>{id}</option>)}
+      </select>
+    </div>
+    {visible.length > 0 && <div className="summary">
+      <span title="分母为上游返回缓存命中数的请求数">命中请求 <b>{hits} / {reported}</b></span>
+      <span title="同时报告输入和缓存命中数的请求中，命中 Token 总数占输入 Token 总数的比例">输入 Token 命中率 <b>{tokenRate == null ? '—' : tokenRate.toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 1 })}</b></span>
+      <span>缺少缓存用量 <b>{visible.length - reported} 条</b></span>
+    </div>}
+    <div className="table-scroll"><table>
+      <thead><tr><th>时间 / 请求 ID</th><th>模型</th><th>账号</th><th>HTTP</th><th>输入 / 输出</th><th>缓存命中 / 未命中 / 写入</th><th>积分</th><th>首 Token / 总耗时</th><th>上游错误</th></tr></thead>
+      <tbody>{visible.map(row => <tr key={row.id}>
+        <td>{date(row.at)}<br /><code className="secondary">{row.id}</code></td>
+        <td><code>{row.model}</code></td>
+        <td>{row.account_id ? accountNames.get(row.account_id) ?? row.account_id : '—'}{row.provider && <small className="secondary">{region[row.provider]}</small>}</td>
+        <td className={row.status >= 400 ? 'error' : ''}>{row.status}</td>
+        <td className="numeric">{number(row.input_tokens)} / {number(row.output_tokens)}</td>
+        <td className="numeric">{number(row.cached_tokens)} / {number(row.cache_miss_tokens)} / {number(row.cache_write_tokens)}</td>
+        <td className="numeric">{row.credit ?? '—'}</td>
+        <td className="numeric">{number(row.first_token_ms)} / {number(row.elapsed_ms)} ms</td>
+        <td>{row.error ?? '—'}</td>
+      </tr>)}</tbody>
+    </table></div>
+    {!visible.length && <p className="empty">{rows ? (model ? '此模型暂无请求记录。' : '暂无请求记录。') : (offline ? '请求日志加载失败。' : '正在加载请求日志…')}</p>}
+  </section>
+}
+
 function AccountCard({ account, position, total, edit, reauthorize, refresh, refreshBalance }: {
   account: Account; position: number; total: number
   edit: (id: string, patch: unknown) => Promise<void>
@@ -168,9 +202,10 @@ export default function ServerPage() {
   function load() {
     return statusPolling.current?.refresh()
   }
+  const includeLogs = page === 'logs'
   useEffect(() => {
     const polling = startStatusPolling(
-      signal => api<Status>('/api/proxy/status', undefined, signal),
+      signal => api<Status>(includeLogs ? '/api/proxy/status' : '/api/proxy/status?recent=false', undefined, signal),
       next => {
         if (next) setStatus(next)
         setOffline(!next)
@@ -181,7 +216,7 @@ export default function ServerPage() {
       polling.stop()
       statusPolling.current = null
     }
-  }, [])
+  }, [includeLogs])
   useEffect(() => {
     if (!login) return
     let cancelled = false
@@ -283,18 +318,7 @@ export default function ServerPage() {
         {accounts.map((account, position) => <AccountCard key={account.id} account={account} position={position}
           total={accounts.length} edit={edit} reauthorize={authorize} refresh={refresh} refreshBalance={refreshBalance} />)}
       </>}
-      {page === 'logs' && <section className="panel"><div className="table-scroll"><table>
-        <thead><tr><th>时间 / 请求 ID</th><th>模型</th><th>账号</th><th>HTTP</th><th>输入 / 输出 / 缓存</th><th>首 Token / 总耗时</th><th>上游错误</th></tr></thead>
-        <tbody>{status?.recent.map(row => <tr key={row.id}>
-          <td>{date(row.at)}<br /><code className="secondary">{row.id}</code></td>
-          <td><code>{row.model}</code></td>
-          <td>{row.account_id ? accountNames.get(row.account_id) ?? row.account_id : '—'}{row.provider && <small className="secondary">{region[row.provider]}</small>}</td>
-          <td className={row.status >= 400 ? 'error' : ''}>{row.status}</td>
-          <td className="numeric">{number(row.input_tokens)} / {number(row.output_tokens)} / {number(row.cached_tokens)}</td>
-          <td className="numeric">{number(row.first_token_ms)} / {number(row.elapsed_ms)} ms</td>
-          <td>{row.error ?? '—'}</td>
-        </tr>)}</tbody>
-      </table></div>{!status?.recent.length && <p className="empty">暂无请求记录。</p>}</section>}
+      {page === 'logs' && <RequestLogs rows={status?.recent} accountNames={accountNames} offline={offline} />}
     </main>
   </>
 }

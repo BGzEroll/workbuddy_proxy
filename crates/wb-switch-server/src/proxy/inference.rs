@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::extract::{rejection::JsonRejection, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event as Sse, KeepAlive, Sse as SseResponse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -18,6 +18,7 @@ use super::{scheduler, ApiError, Proxy, RequestLog};
 
 pub async fn chat(
     State(proxy): State<Proxy>,
+    headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(mut body) = body.map_err(|error| {
@@ -64,7 +65,8 @@ pub async fn chat(
     };
     let mut request = Request::new(proxy.clone(), id);
     let request_id = request.log.id.parse().unwrap();
-    let mut response = match forward(&proxy, &mut body, streaming, n, &mut request).await {
+    let mut response = match forward(&proxy, &mut body, streaming, n, &headers, &mut request).await
+    {
         Ok(Upstream::Json(mut value)) => {
             protocol::normalize_completion(&mut value);
             request.success().await;
@@ -163,6 +165,7 @@ async fn forward(
     body: &mut Value,
     streaming: bool,
     n: u64,
+    headers: &HeaderMap,
     request: &mut Request,
 ) -> Result<Upstream, ApiError> {
     body["stream"] = json!(true);
@@ -170,7 +173,7 @@ async fn forward(
         body["stream_options"]["include_usage"] = json!(true);
     }
 
-    let response = scheduler::send(proxy, body, request).await?;
+    let response = scheduler::send(proxy, body, headers, request).await?;
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
@@ -265,6 +268,9 @@ impl Request {
                 input_tokens: None,
                 output_tokens: None,
                 cached_tokens: None,
+                cache_miss_tokens: None,
+                cache_write_tokens: None,
+                credit: None,
                 first_token_ms: None,
                 elapsed_ms: 0,
                 error: Some("client_disconnected".into()),
@@ -291,16 +297,26 @@ impl Request {
     }
 
     fn observe(&mut self, chunk: &Value) {
-        let usage = &chunk["usage"];
-        self.log.input_tokens = usage["prompt_tokens"].as_u64().or(self.log.input_tokens);
-        self.log.output_tokens = usage["completion_tokens"]
-            .as_u64()
-            .or(self.log.output_tokens);
-        self.log.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .or(usage["cached_tokens"].as_u64())
-            .or(usage["cache_read_input_tokens"].as_u64())
-            .or(self.log.cached_tokens);
+        if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
+            self.log.input_tokens = usage["prompt_tokens"].as_u64().or(self.log.input_tokens);
+            self.log.output_tokens = usage["completion_tokens"]
+                .as_u64()
+                .or(self.log.output_tokens);
+            self.log.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .or(usage["cached_tokens"].as_u64())
+                .or(usage["cache_read_input_tokens"].as_u64())
+                .or(usage["prompt_cache_hit_tokens"].as_u64())
+                .or(self.log.cached_tokens);
+            self.log.cache_miss_tokens = usage["prompt_cache_miss_tokens"]
+                .as_u64()
+                .or(self.log.cache_miss_tokens);
+            self.log.cache_write_tokens = usage["prompt_cache_write_tokens"]
+                .as_u64()
+                .or(usage["cache_creation_input_tokens"].as_u64())
+                .or(self.log.cache_write_tokens);
+            self.log.credit = usage["credit"].as_f64().or(self.log.credit);
+        }
         if self.log.first_token_ms.is_none() && protocol::has_token(chunk) {
             self.log.first_token_ms = Some(self.started.elapsed().as_millis() as u64);
         }

@@ -16,7 +16,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -69,6 +69,9 @@ struct RequestLog {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cached_tokens: Option<u64>,
+    cache_miss_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    credit: Option<f64>,
     first_token_ms: Option<u64>,
     elapsed_ms: u64,
     error: Option<String>,
@@ -517,11 +520,19 @@ async fn models(State(proxy): State<Proxy>) -> Json<Value> {
     Json(json!({"object": "list", "data": data}))
 }
 
-async fn status(State(proxy): State<Proxy>) -> Json<Value> {
+#[derive(Deserialize)]
+struct StatusQuery {
+    recent: Option<bool>,
+}
+
+async fn status(State(proxy): State<Proxy>, Query(query): Query<StatusQuery>) -> Json<Value> {
     let accounts = proxy.accounts();
     let today = checkin::date_str(None);
     let runtime = proxy.account_runtime.lock().unwrap().clone();
-    let metrics = proxy.metrics.lock().unwrap().clone();
+    let recent = query
+        .recent
+        .unwrap_or(true)
+        .then(|| proxy.metrics.lock().unwrap().recent.clone());
     let observations = proxy.observations.lock().unwrap();
     let available = accounts
         .iter()
@@ -568,14 +579,17 @@ async fn status(State(proxy): State<Proxy>) -> Json<Value> {
             Some(meta)
         })
         .collect();
-    Json(json!({
+    let mut value = json!({
         "uptime_seconds": proxy.started.elapsed().as_secs(),
         "api_key": proxy.api_key,
         "active_requests": proxy.active.load(Ordering::Relaxed),
         "available_accounts": available,
         "accounts": metadata,
-        "recent": metrics.recent,
-    }))
+    });
+    if let Some(recent) = recent {
+        value["recent"] = json!(recent);
+    }
+    Json(value)
 }
 
 async fn edit_account(

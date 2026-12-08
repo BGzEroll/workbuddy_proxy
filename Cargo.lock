@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-core"
-version = "0.1.62"
+version = "0.1.64"
 dependencies = [
  "base64",
  "chrono",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-server"
-version = "0.1.62"
+version = "0.1.64"
 dependencies = [
  "async-stream",
  "axum",
@@ -1551,6 +1551,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "uuid",

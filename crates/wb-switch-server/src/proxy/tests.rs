@@ -298,6 +298,59 @@ async fn chat_preserves_request_and_parallel_tool_calls_reasoning_usage() {
 }
 
 #[tokio::test]
+async fn workbuddy_cache_usage_and_session_survive_forwarding() {
+    let upstream = Router::new().route(
+        "/v2/chat/completions",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["x-session-id"], "session-test");
+            assert!(uuid::Uuid::try_parse_ascii(headers["x-conversation-id"].as_bytes()).is_ok());
+            assert_eq!(body["prompt_cache_key"], "conversation-test");
+            let mut events = chunks();
+            events.last_mut().unwrap()["usage"] = json!({
+                "prompt_tokens": 4578, "completion_tokens": 1, "credit": 0.01,
+                "prompt_cache_hit_tokens": 4352, "prompt_cache_miss_tokens": 226,
+                "prompt_cache_write_tokens": 0
+            });
+            response_stream(events)
+        }),
+    );
+    let fixture = Fixture::start(Some(upstream), None).await;
+    let mut body = chat_body(false);
+    body["model"] = json!("hy4flash");
+    body["prompt_cache_key"] = json!("conversation-test");
+    let response = fixture
+        .client
+        .post(format!("{}/v1/chat/completions", fixture.base))
+        .bearer_auth(&fixture.proxy.api_key)
+        .header("x-session-id", "session-test")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let completion: Value = response.json().await.unwrap();
+    assert_eq!(completion["usage"]["prompt_cache_hit_tokens"], 4352);
+    for (query, include_recent) in [("", true), ("?recent=false", false)] {
+        let status: Value = fixture
+            .client
+            .get(format!("{}/api/proxy/status{query}", fixture.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status.get("recent").is_some(), include_recent);
+        if include_recent {
+            let row = &status["recent"][0];
+            assert_eq!(row["cached_tokens"], 4352);
+            assert_eq!(row["cache_miss_tokens"], 226);
+            assert_eq!(row["cache_write_tokens"], 0);
+            assert_eq!(row["credit"], 0.01);
+        }
+    }
+}
+
+#[tokio::test]
 async fn upstream_limits_and_denials_do_not_switch_accounts() {
     let tokens = Arc::new(Mutex::new(Vec::new()));
     let upstream = Router::new().route(

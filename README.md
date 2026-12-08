@@ -4,7 +4,7 @@
 
 ## 正式部署
 
-将 `docker-compose.yml` 放到服务器上的部署目录，把 `image` 中的 `replace-with-dockerhub-username` 替换为发布者的 Docker Hub 用户名。镜像发布后，在该目录执行以下命令。
+将 `docker-compose.yml` 放到服务器上的部署目录，在该目录拉取 `bgzerol/workbuddy-proxy` 镜像并启动。
 
 ```bash
 docker compose pull
@@ -17,7 +17,7 @@ docker compose up -d
 
 ### 更新与回退
 
-更新 `latest` 时，在原部署目录执行 `docker compose pull` 和 `docker compose up -d`。如需固定或回退到已发布的版本，把 `image` 改为对应标签（例如 `你的用户名/workbuddy-proxy:0.1.63`），再执行同样的命令。部署目录和数据卷保持一致即可沿用现有数据。[Docker Compose 拉取镜像](https://docs.docker.com/reference/cli/docker/compose/pull/)
+更新 `latest` 时，在原部署目录执行 `docker compose pull` 和 `docker compose up -d`。如需固定或回退到已发布的版本，把 `image` 改为对应标签（例如 `bgzerol/workbuddy-proxy:0.1.63`），再执行同样的命令。部署目录和数据卷保持一致即可沿用现有数据。[Docker Compose 拉取镜像](https://docs.docker.com/reference/cli/docker/compose/pull/)
 
 ### 备份数据卷
 
@@ -51,8 +51,8 @@ docker run -d --name workbuddy-proxy-dev -p 8080:8080 \
 在源码目录执行。将用户名和示例版本号替换为本次发布使用的值。
 
 ```bash
-DOCKERHUB_USER=replace-with-dockerhub-username
-VERSION=0.1.63
+DOCKERHUB_USER=bgzerol
+VERSION=0.1.64
 IMAGE="${DOCKERHUB_USER}/workbuddy-proxy"
 
 docker login --username "$DOCKERHUB_USER"

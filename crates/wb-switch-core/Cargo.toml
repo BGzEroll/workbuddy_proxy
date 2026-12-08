@@ -1,6 +1,6 @@
 [package]
 name = "wb-switch-core"
-version = "0.1.62"
+version = "0.1.64"
 edition = "2021"
 description = "WorkBuddy accounts and upstream maintenance"
 
